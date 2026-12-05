@@ -201,3 +201,20 @@ def test_catchup_cap_matched_radar_fades_smoothly_from_matched_release_start():
   assert 1.45 < caps[-1] < 1.5
   assert cap_at(release_start + FOLLOW_GAP_BUFFER_FADE) is None
   assert cap_at(release_start + FOLLOW_GAP_BUFFER_FADE + 0.5) is None
+
+
+def test_catchup_cap_relax_catchup_raises_close_cap_and_tightens_buffer():
+  v_ego = 28.0
+  v_lead = 28.0
+  t_follow = 1.05
+  desired_gap = float(desired_follow_distance(v_ego, v_lead, t_follow))
+  ld = lead(d_rel=desired_gap + 2.0, v_lead=v_lead, radar=True)
+
+  default_cap = _catchup_cap(ld, v_ego, t_follow, source="lead0", tracking=True, post_departure=False)
+  relaxed_cap = _catchup_cap(ld, v_ego, t_follow, source="lead0", tracking=True, post_departure=False, relax_catchup=True)
+  assert default_cap is not None and relaxed_cap is not None and relaxed_cap > default_cap + 0.2
+
+  # Relaxed zone releases earlier: at 4.0 m gap_error, v_ego=28 -> buffer=2.24, fade=1.5 -> released
+  far_ld = lead(d_rel=desired_gap + 4.0, v_lead=v_lead, radar=False)
+  assert _catchup_cap(far_ld, v_ego, t_follow, source="lead0", tracking=True, post_departure=False, relax_catchup=True) is None
+  assert _catchup_cap(far_ld, v_ego, t_follow, source="lead0", tracking=True, post_departure=False, relax_catchup=False) is not None

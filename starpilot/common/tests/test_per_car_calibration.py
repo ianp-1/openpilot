@@ -146,14 +146,16 @@ def test_per_car_mount_roll_offset_is_isolated_and_preserves_manual_override(tmp
   assert get_mount_roll_offset_deg(params, "VOLKSWAGEN_ID4_MK1", bank_path=bank_path) == ID4_DEFAULT_MOUNT_ROLL_OFFSET_DEG
   assert get_mount_roll_offset_deg(params, "HONDA_CRV_5G", bank_path=bank_path) == CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG
 
-  # Migrate pre-existing banked CR-V 0.0 -> +0.8 without stomping a custom override or ID.4's -1.45
-  bank_path.write_text(json.dumps({
-    "version": 1,
-    "cars": {
-      "HONDA_CRV_5G": {"blobs": {}, "camera_offset": 0.0, "mount_roll_offset_deg": 0.0},
-    },
-  }, indent=2), encoding="utf-8")
-  assert get_mount_roll_offset_deg(params, "HONDA_CRV_5G", bank_path=bank_path) == CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG
+  # Migrate pre-existing banked CR-V 0.0 or 0.8 -> +1.25 without stomping a custom override or ID.4's -1.45
+  for legacy_roll in (0.0, 0.8):
+    bank_path.write_text(json.dumps({
+      "version": 1,
+      "cars": {
+        "HONDA_CRV_5G": {"blobs": {}, "camera_offset": 0.0, "mount_roll_offset_deg": legacy_roll},
+      },
+    }, indent=2), encoding="utf-8")
+    assert get_mount_roll_offset_deg(params, "HONDA_CRV_5G", bank_path=bank_path) == CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG
+  assert CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG == 1.25
 
   sync_per_car_calibration(params, None, id4_cp, bank_path=bank_path)
   assert get_mount_roll_offset_deg(params, "VOLKSWAGEN_ID4_MK1", bank_path=bank_path) == ID4_DEFAULT_MOUNT_ROLL_OFFSET_DEG

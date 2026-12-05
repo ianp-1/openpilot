@@ -55,7 +55,7 @@ def get_honda_bosch_wind_brake_mps2(v_ego: float) -> float:
 
 def get_honda_bosch_gas_lookup(car_fingerprint, v_ego: float, default_bp, default_v):
   if car_fingerprint == CAR.HONDA_CRV_5G:
-    top_gas = float(np.interp(v_ego, [10.0, 28.0], [950.0, 1350.0]))
+    top_gas = float(np.interp(v_ego, [10.0, 28.0], [1075.0, 1260.0]))
     return [-0.20, 2.0], [0.0, top_gas]
   return default_bp, default_v
 
@@ -67,7 +67,7 @@ def update_honda_bosch_braking(braking: bool, gas_pedal_force: float, stopping: 
     return False
   if stopping:
     return True
-  if accel is not None and accel > 0.05:
+  if accel is not None and accel > 0.0:
     return False
   if braking:
     return gas_pedal_force <= BOSCH_BRAKE_FORCE_RELEASE
@@ -187,7 +187,7 @@ def process_hud_alert(hud_alert):
 LEARNER_META_PATH = "/data/honda_learner_meta.json"
 
 # Bump when learner semantics change so persisted values are discarded
-LEARN_VERSION = 3
+LEARN_VERSION = 4
 
 # Learner tick cadence: update() runs every 2 controller frames at 100 Hz → 0.02 s per tick
 _LEARNER_DT = 2 * DT_CTRL  # 0.02 s
@@ -342,8 +342,8 @@ class LongGasLearner:
         gas_error = lagged_accel - a_ego
         self.last_gas_error = float(gas_error)
 
-        # --- gasfactor update (gas_pedal_force > 0 gate) ---
-        if gas_error != 0.0 and gas_pedal_force > 0.0:
+        # --- gasfactor update (gas_pedal_force > 0 gate; freeze CR-V crawl launch below 5 m/s) ---
+        if gas_error != 0.0 and gas_pedal_force > 0.0 and (self.car_fingerprint != "HONDA_CRV_5G" or v_ego >= 5.0):
           if self.car_fingerprint in ("HONDA_INSIGHT", "HONDA_CIVIC_BOSCH"):  # gas pedal reacts too slowly
             learn_speed = 150.0
           elif self.car_fingerprint in ("ACURA_RDX_3G", "ACURA_RDX_3G_MMR", "HONDA_CRV_5G"):  # Prevent overreacting to turbo lag
@@ -361,11 +361,20 @@ class LongGasLearner:
             wind_learn_speed = 100.0
           else:
             wind_learn_speed = 1000.0
-          wind_adjust = 1.0 + wind_brake_ms2 / wind_learn_speed
-          self.raw_windfactor = np.clip(
-            self.raw_windfactor * (wind_adjust if gas_error > 0.0 else 1.0 / wind_adjust),
-            _HARD_LO, _HARD_HI
-          )
+          if self.car_fingerprint == "HONDA_CRV_5G":
+            if abs(pitch) < 0.01:
+              wind_err = float(np.clip(gas_error, -0.5, 0.5))
+              if abs(wind_err) > 0.02:
+                self.raw_windfactor = np.clip(
+                  self.raw_windfactor * (1.0 + wind_brake_ms2 * wind_err / wind_learn_speed),
+                  _HARD_LO, _HARD_HI
+                )
+          else:
+            wind_adjust = 1.0 + wind_brake_ms2 / wind_learn_speed
+            self.raw_windfactor = np.clip(
+              self.raw_windfactor * (wind_adjust if gas_error > 0.0 else 1.0 / wind_adjust),
+              _HARD_LO, _HARD_HI
+            )
 
     # Anti-windup shadows — operate on lagged command as well (G1 requirement)
     if gas_pedal_force <= 0.0:
@@ -421,7 +430,7 @@ def _load_learner_meta(car_fingerprint: str) -> tuple[float, float]:
   from the sidecar JSON. Returns (1.0, 1.0) on any mismatch or error.
 
   The sidecar JSON is written atomically (temp-then-rename) and carries:
-    {"car_fingerprint": "...", "learn_version": 3}
+    {"car_fingerprint": "...", "learn_version": 4}
 
   Note: does NOT touch params_keys.h (boot-brick trap on this fork).
   """
@@ -858,6 +867,14 @@ class CarController(CarControllerBase):
           self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           gas_pedal_force = accel + wind_brake_mps2 * self._learner.windfactor + hill_brake
 
+          # Anchor the learned gain at min_gas so gasfactor scales the offset from the pedal-on
+          # threshold rather than shifting where gas starts.
+          gas_bp, gas_v = get_honda_bosch_gas_lookup(
+            self.CP.carFingerprint, CS.out.vEgo,
+            self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V,
+          )
+          min_gas = gas_bp[0]
+
           if live["live_learning_gas"]:
             self._learner.update(
               accel_cmd=accel,
@@ -872,16 +889,9 @@ class CarController(CarControllerBase):
               at_standstill=(CS.out.vEgo <= 0.0),
               pitch=self.pitch,
               brake_addon=float(brake_addon),
-              at_accel_max=(gas_pedal_force >= self.params.BOSCH_ACCEL_MAX),
+              at_accel_max=((gas_pedal_force - min_gas) * self._learner.gasfactor + min_gas >= gas_bp[-1]),
             )
 
-          # Anchor the learned gain at min_gas so gasfactor scales the offset from the pedal-on
-          # threshold rather than shifting where gas starts.
-          gas_bp, gas_v = get_honda_bosch_gas_lookup(
-            self.CP.carFingerprint, CS.out.vEgo,
-            self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V,
-          )
-          min_gas = gas_bp[0]
           self.gas = float(np.interp((gas_pedal_force - min_gas) * self._learner.gasfactor + min_gas,
                                      gas_bp, gas_v))
           # limit gas ramp to 60 units per frame, matches stock. Higher sometimes causes powertrain

@@ -511,13 +511,14 @@ class TestHondaFingerprint:
   def test_honda_crv_5g_gas_lookup_and_downhill_brake_release(self):
     bp_low, v_low = get_honda_bosch_gas_lookup(CAR.HONDA_CRV_5G, 10.0, [0.0, 2.0], [0.0, 1600.0])
     bp_hi, v_hi = get_honda_bosch_gas_lookup(CAR.HONDA_CRV_5G, 28.0, [0.0, 2.0], [0.0, 1600.0])
-    assert bp_low == pytest.approx([-0.20, 2.0]) and v_low == pytest.approx([0.0, 950.0])
-    assert bp_hi == pytest.approx([-0.20, 2.0]) and v_hi == pytest.approx([0.0, 1350.0])
+    assert bp_low == pytest.approx([-0.20, 2.0]) and v_low == pytest.approx([0.0, 1075.0])
+    assert bp_hi == pytest.approx([-0.20, 2.0]) and v_hi == pytest.approx([0.0, 1260.0])
     assert get_honda_bosch_gas_lookup(CAR.HONDA_ACCORD, 28.0, [0.0, 2.0], [0.0, 1600.0]) == ([0.0, 2.0], [0.0, 1600.0])
 
-    # Releases latched brake when planner requests positive accel (unless stopping)
-    assert update_honda_bosch_braking(True, -0.05, False, True, accel=0.06) is False
-    assert update_honda_bosch_braking(True, -0.05, False, True, accel=0.04) is True
+    # Releases latched brake immediately on positive planner accel (unless stopping)
+    assert update_honda_bosch_braking(True, -0.05, False, True, accel=0.01) is False
+    assert update_honda_bosch_braking(True, -0.05, False, True, accel=0.0) is True
+    assert update_honda_bosch_braking(True, -0.05, False, True, accel=-0.01) is True
     assert update_honda_bosch_braking(True, -0.05, True, True, accel=0.20) is True
 
     # Negative min_gas_accel permits idle/anti-deadband gas above -0.20 when not braking

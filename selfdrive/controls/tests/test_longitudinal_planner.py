@@ -916,7 +916,7 @@ def test_crv_tracked_lead_catchup_tune_is_vehicle_specific():
   assert get_tracked_lead_catchup_bias_cap(crv) == pytest.approx(65.0)
   assert get_tracked_lead_catchup_speed_range(crv) == pytest.approx((10.0, 18.0))
   assert get_tracked_lead_catchup_fade_margins(crv) == pytest.approx((0.75, 6.5))
-  assert get_tracked_lead_catchup_cruise_error_full(crv) == pytest.approx(0.75)
+  assert get_tracked_lead_catchup_cruise_error_full(crv) == pytest.approx(0.35)
   assert get_tracked_lead_catchup_bias_cap(civic) is None
   assert get_tracked_lead_catchup_speed_range(civic) is None
 
@@ -5012,3 +5012,49 @@ def test_crv_planner_jerk_and_close_lead_recovery_unstuck():
     planner.update(sm_run, toggles)
   assert planner.mpc.source == "cruise"
   assert planner.a_desired > -0.95
+
+
+def test_crv_wave5_follow_gap_and_low_speed_braking(monkeypatch):
+  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import get_planner_v_ego
+  crv_cp = CarInterface.get_non_essential_params(CAR.HONDA_CRV_5G)
+  civic_cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+
+  # 1. get_planner_v_ego uses vEgo directly on CR-V without cluster speed inflation
+  cs = SimpleNamespace(vEgo=30.0, vEgoCluster=30.7)
+  assert get_planner_v_ego(crv_cp, cs) == pytest.approx(30.0)
+  assert get_planner_v_ego(civic_cp, cs) == pytest.approx(30.7)
+
+  # 2. Prebrake headway and stopped-lead radar obstacle bias for CR-V
+  assert get_follow_prebrake_min_headway(crv_cp, 1.0) == pytest.approx(1.0)
+  radar_stopped = make_lead(status=True, d_rel=18.0, v_lead=0.2, radar=True, model_prob=0.5)
+  assert 0.0 < get_honda_crv_5g_stopped_lead_obstacle_bias(crv_cp, radar_stopped, v_ego=8.0) < 1.0
+
+  # 3. CR-V close_lead_brake_cap bounds 0.7 * lead_brake by finite stopping distance and slews non-emergency drops
+  crv_planner = LongitudinalPlanner(crv_cp, init_v=4.51)
+  slow_follow = make_lead(status=True, d_rel=16.12, v_lead=4.51, a_lead=-2.8, radar=True, model_prob=0.99)
+  capped = crv_planner.get_close_lead_brake_cap(slow_follow, 4.51, -3.5)
+  assert capped is None or capped > -1.0
+
+  # 4. long_mpc CR-V catchup bias admits high-confidence centered vision leads
+  calls = []
+  monkeypatch.setattr(
+    "openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc.get_tracked_lead_catchup_bias",
+    lambda *a, **k: calls.append(True) or np.zeros_like(T_IDXS_MPC),
+  )
+  mpc = LongitudinalMpc()
+  mpc.set_weights(prev_accel_constraint=True, v_ego=25.0)
+  mpc.set_cur_state(25.0, 0.0)
+  x = np.zeros_like(T_IDXS_MPC)
+  v = np.full_like(T_IDXS_MPC, 25.0)
+  a = np.zeros_like(T_IDXS_MPC)
+  j = np.zeros_like(T_IDXS_MPC)
+  rstate = log.RadarState.new_message()
+  rstate.leadOne = log.RadarState.LeadData.new_message(
+    status=True, dRel=60.0, vLead=25.0, yRel=0.2, modelProb=0.95, radar=False,
+  )
+  mpc.update(
+    rstate, v_cruise=30.0, x=x, v=v, a=a, j=j, danger_factor=1.0, t_follow=1.0,
+    tracking_lead=True, optional_far_lead_comfort=True, tracked_lead_catchup_bias_cap=65.0,
+  )
+  assert len(calls) == 1

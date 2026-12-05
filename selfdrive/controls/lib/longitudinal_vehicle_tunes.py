@@ -32,6 +32,7 @@ GM_SILVERADO_EARLY_FOLLOW_MAX_LATERAL_OFFSET = 1.2
 DEFAULT_FOLLOW_PREBRAKE_MIN_HEADWAY = 1.25
 GM_SILVERADO_FOLLOW_PREBRAKE_MIN_HEADWAY = 1.25
 FORD_LIGHTNING_FOLLOW_PREBRAKE_MIN_HEADWAY = 0.75
+HONDA_CRV_5G_FOLLOW_PREBRAKE_MIN_HEADWAY = 1.0
 FORD_LIGHTNING_TRACKED_LEAD_CATCHUP_MIN_HEADWAY_MARGIN = 0.10
 FORD_LIGHTNING_TRACKED_LEAD_CATCHUP_FULL_HEADWAY_MARGIN = 0.25
 FORD_LIGHTNING_TRACKED_LEAD_CATCHUP_BIAS_GAIN = 1.0
@@ -45,7 +46,7 @@ HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_BIAS_GAIN = 1.25
 HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_BIAS_CAP = 65.0
 HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_SPEED_RANGE = (10.0, 18.0)
 HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_FADE_MARGINS = (0.75, 6.5)
-HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_CRUISE_ERROR_FULL = 0.75
+HONDA_CRV_5G_TRACKED_LEAD_CATCHUP_CRUISE_ERROR_FULL = 0.35
 FORD_LIGHTNING_FAR_FOLLOW_BRAKE_SLEW_RATE = 2.5
 FORD_LIGHTNING_FAR_FOLLOW_RELEASE_SLEW_RATE = 1.75
 FORD_LIGHTNING_STANDSTILL_GUARD_DISTANCE_MARGIN = 5.0
@@ -206,14 +207,13 @@ def get_honda_crv_5g_early_radar_follow_cap(CP, lead, v_ego, accel_min):
 
 
 def get_honda_crv_5g_stopped_lead_obstacle_bias(CP, lead, v_ego):
-  """Bring the CR-V's vision stopped-lead target in without changing stops."""
+  """Bring the CR-V's stopped-lead target in without changing stops."""
   if (
     not is_honda_crv_5g(CP) or
     lead is None or not bool(getattr(lead, "status", False)) or
     float(v_ego) <= 0.0 or float(v_ego) > HONDA_CRV_5G_STOPPED_LEAD_MAX_EGO_SPEED or
     float(getattr(lead, "vLead", 0.0)) > HONDA_CRV_5G_STOPPED_LEAD_MAX_SPEED or
-    bool(getattr(lead, "radar", False)) or
-    float(getattr(lead, "modelProb", 0.0)) < 0.95 or
+    (not bool(getattr(lead, "radar", False)) and float(getattr(lead, "modelProb", 0.0)) < 0.95) or
     abs(float(getattr(lead, "yRel", 0.0))) > HONDA_CRV_5G_STOPPED_LEAD_MAX_LATERAL_OFFSET
   ):
     return 0.0
@@ -599,6 +599,8 @@ def get_follow_prebrake_min_headway(CP, t_follow):
     return max(float(t_follow), GM_SILVERADO_FOLLOW_PREBRAKE_MIN_HEADWAY)
   if CP.brand == "ford" and str(CP.carFingerprint) == "FORD_F_150_LIGHTNING_MK1":
     return max(float(t_follow), FORD_LIGHTNING_FOLLOW_PREBRAKE_MIN_HEADWAY)
+  if is_honda_crv_5g(CP):
+    return max(float(t_follow), HONDA_CRV_5G_FOLLOW_PREBRAKE_MIN_HEADWAY)
   return max(float(t_follow), DEFAULT_FOLLOW_PREBRAKE_MIN_HEADWAY)
 
 

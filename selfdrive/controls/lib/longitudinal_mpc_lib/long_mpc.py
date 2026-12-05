@@ -975,8 +975,13 @@ class LongitudinalMpc:
         elif prev_source == 'lead1':
           cruise_obstacle += self.get_stable_follow_cruise_hysteresis(lead_two, v_ego, t_follow)
       crv_tracked_lead_tune = tracked_lead_catchup_bias_cap is not None
+      crv_vision_lead_ok = (
+        not bool(getattr(lead_one, "radar", False)) and
+        float(getattr(lead_one, "modelProb", 0.0)) >= 0.90 and
+        abs(float(getattr(lead_one, "yRel", 0.0))) <= 1.2
+      )
       if (optional_far_lead_comfort and tracking_lead and lead_one.status and
-          (not crv_tracked_lead_tune or bool(getattr(lead_one, "radar", False)))):
+          (not crv_tracked_lead_tune or bool(getattr(lead_one, "radar", False)) or crv_vision_lead_ok)):
         desired_gap = desired_follow_distance(v_ego, lead_one.vLead, t_follow)
         closing_speed = max(0.0, v_ego - lead_one.vLead)
         catchup_kwargs = {}

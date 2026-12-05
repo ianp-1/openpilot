@@ -102,7 +102,7 @@ def is_nonurgent_duplicate_vision_follow(lead_one, lead_two, v_ego: float, t_fol
 
 
 def _catchup_cap(lead, v_ego: float, t_follow: float, *, source: str, tracking: bool,
-                 post_departure: bool) -> float | None:
+                 post_departure: bool, relax_catchup: bool = False) -> float | None:
   if lead is None or not lead.status or post_departure:
     return None
 
@@ -117,28 +117,40 @@ def _catchup_cap(lead, v_ego: float, t_follow: float, *, source: str, tracking: 
     return None
 
   gap_error = float(lead.dRel) - float(desired_follow_distance(v_ego, lead.vLead, t_follow))
-  buffer = max(FOLLOW_GAP_BUFFER_MIN, FOLLOW_GAP_BUFFER_GAIN * float(v_ego))
+  buf_min = 2.0 if relax_catchup else FOLLOW_GAP_BUFFER_MIN
+  buf_gain = 0.08 if relax_catchup else FOLLOW_GAP_BUFFER_GAIN
+  buf_fade = 1.5 if relax_catchup else FOLLOW_GAP_BUFFER_FADE
+  buffer = max(buf_min, buf_gain * float(v_ego))
   matched_radar = radar and tracking and _matched(lead, v_ego, t_follow)
-  release_start = buffer - 0.75 if matched_radar else buffer
-  if gap_error >= release_start + FOLLOW_GAP_BUFFER_FADE:
+  if relax_catchup:
+    release_start = max(0.5, buffer - 0.75) if matched_radar else buffer
+  else:
+    release_start = buffer - 0.75 if matched_radar else buffer
+  if gap_error >= release_start + buf_fade:
     return None
 
   if matched_radar:
     if source == "cruise" and gap_error <= 0.75 and lead_delta < minimum_delta:
       return 0.04
 
-  edge = np.interp(lead_delta, [-0.5, 0.0, 1.0], [0.16, 0.08, 0.02])
-  near = min(float(edge), 0.03)
+  if relax_catchup:
+    edge = np.interp(lead_delta, [-0.5, 0.0, 1.0], [0.28, 0.18, 0.06])
+    near = min(float(edge), 0.08)
+  else:
+    edge = np.interp(lead_delta, [-0.5, 0.0, 1.0], [0.16, 0.08, 0.02])
+    near = min(float(edge), 0.03)
   gap_factor = float(np.clip(max(gap_error, 0.0) / max(buffer, 0.1), 0.0, 1.0))
   cap = float(np.interp(gap_factor, [0.0, 1.0], [near, float(edge)]))
-  allowance = float(np.clip(gap_error / 4.0, 0.0, 1.0))
+  allowance_scale = 2.5 if relax_catchup else 4.0
+  allowance_weight = 0.75 if relax_catchup else 0.55
+  allowance = float(np.clip(gap_error / allowance_scale, 0.0, 1.0))
   if v_ego >= 12.0:
-    allowance *= 0.55 * float(np.clip((0.35 - brake) / 0.35, 0.0, 1.0))
-  cap += allowance * 0.55
+    allowance *= allowance_weight * float(np.clip((0.35 - brake) / 0.35, 0.0, 1.0))
+  cap += allowance * allowance_weight
   entry = float(np.clip((v_ego - 8.0) / 4.0, 0.0, 1.0))
   cap = float(np.interp(entry, [0.0, 1.0], [1.5, cap]))
   if gap_error > release_start:
-    gap_fade = float(np.clip((gap_error - release_start) / FOLLOW_GAP_BUFFER_FADE, 0.0, 1.0))
+    gap_fade = float(np.clip((gap_error - release_start) / buf_fade, 0.0, 1.0))
     cap = float(np.interp(gap_fade, [0.0, 1.0], [cap, 1.5]))
   return min(1.5, cap)
 
@@ -214,7 +226,7 @@ def _steady_follow_deadband(lead, v_ego: float, t_follow: float, previous: float
 
 def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_follow: float,
           previous_target: float, raw_target: float, tracking: bool, post_departure: bool,
-          blocked: bool, panic_bypass: bool) -> FollowResult:
+          blocked: bool, panic_bypass: bool, relax_catchup: bool = False) -> FollowResult:
   if blocked or panic_bypass or post_departure:
     return FollowResult(None, None, None, float(raw_target))
 
@@ -223,7 +235,7 @@ def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_foll
     return FollowResult(None, None, None, float(raw_target))
 
   cap = _catchup_cap(lead, v_ego, t_follow, source=source, tracking=tracking,
-                     post_departure=post_departure)
+                     post_departure=post_departure, relax_catchup=relax_catchup)
   floor = _matched_brake_floor(lead, v_ego, t_follow)
   target = float(raw_target)
   if floor is not None:

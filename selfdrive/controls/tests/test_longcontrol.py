@@ -99,6 +99,23 @@ def test_honda_stopping_defaults_follow_civic_bosch_carparams():
   assert lc.honda_v_ego_stopping == pytest.approx(cp.vEgoStopping)
 
 
+def test_honda_stopping_defaults_follow_crv_5g_carparams():
+  cp = make_longcontrol_cp(
+    brand="honda",
+    carFingerprint=HONDA_CAR.HONDA_CRV_5G,
+    stopAccel=-2.0,
+    stoppingDecelRate=0.1,
+    vEgoStarting=0.5,
+    vEgoStopping=0.5,
+  )
+  lc = LongControl(cp)
+  lc.params = _DefaultHondaParams()
+  lc._read_honda_long_params()
+
+  assert lc.honda_stopping_decel_rate == pytest.approx(0.1)
+  assert lc.honda_stop_accel == pytest.approx(-2.0)
+
+
 def test_honda_saved_stopping_params_still_override_carparams():
   cp = make_honda_bosch_cp()
   lc = LongControl(cp)

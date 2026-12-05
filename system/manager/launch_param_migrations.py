@@ -51,6 +51,7 @@ CRV_ID4_SEED_BOOLS = {
   "ForceFingerprint": False,
   "BoschARadar": True,
   "HondaLiveLearningGas": True,
+  "HondaTorqueOutputLowPassFilter": True,
   "AlwaysOnLateral": True,
   "AlwaysOnLateralLKAS": True,
   "PauseAOLOnBrake": False,
@@ -96,6 +97,11 @@ CRV_ID4_SEED_FLOATS = {
   "LaneChangeCloseGapSeconds": 0.6,
   "CustomCruise": 1.0,
   "CustomCruiseLong": 5.0,
+  "HondaTorqueOutputLpfTauLowSpeed": 0.07,
+  "HondaTorqueOutputLpfTauStandard": 0.05,
+  "HondaTorqueOutputLpfTauHighway": 0.01,
+  "HondaOverrideFadeUpSecs": 0.9,
+  "HondaStoppingDecelRateLong": 0.1,
 }
 
 CRV_LEARNER_SEED_FLOATS = {
@@ -105,7 +111,7 @@ CRV_LEARNER_SEED_FLOATS = {
 
 CRV_LEARNER_META = {
   "car_fingerprint": "HONDA_CRV_5G",
-  "learn_version": 3,
+  "learn_version": 4,
 }
 
 CRV_ID4_SSH_GITHUB_USER = "ianp-1"

@@ -541,12 +541,31 @@ class TestAntiWindupShadowParity(unittest.TestCase):
     self.assertGreater(default_delta, 0.0)
     self.assertLess(crv_delta, default_delta * 0.5)
 
+  def test_crv_5g_wave5_low_speed_gas_freeze_and_proportional_wind_learning(self):
+    """CR-V Wave 5: freeze gasfactor below 5 m/s, deadband/pitch-gate/scale windfactor."""
+    crv = _make_learner(fingerprint="HONDA_CRV_5G")
+    _tick_n(crv, _LAG_TICKS + 60, v_ego=3.0, accel_cmd=1.2, a_ego=0.4, gas_pedal_force=0.8, wind_brake_ms2=0.2)
+    self.assertAlmostEqual(crv.raw_gasfactor, 1.0, places=6)
+
+    crv_pitch = _make_learner(fingerprint="HONDA_CRV_5G")
+    _tick_n(crv_pitch, _LAG_TICKS + 60, v_ego=25.0, pitch=0.015, accel_cmd=0.1, a_ego=0.4, gas_pedal_force=0.4, wind_brake_ms2=0.25)
+    self.assertAlmostEqual(crv_pitch.raw_windfactor, 1.0, places=6)
+
+    crv_db = _make_learner(fingerprint="HONDA_CRV_5G")
+    _tick_n(crv_db, _LAG_TICKS + 60, v_ego=25.0, pitch=0.0, accel_cmd=0.20, a_ego=0.215, gas_pedal_force=0.4, wind_brake_ms2=0.25)
+    self.assertAlmostEqual(crv_db.raw_windfactor, 1.0, places=6)
+
+    crv_prop = _make_learner(fingerprint="HONDA_CRV_5G")
+    _tick_n(crv_prop, _LAG_TICKS + 60, v_ego=28.0, pitch=0.0, accel_cmd=0.2, a_ego=0.3, gas_pedal_force=0.4, wind_brake_ms2=0.25)
+    self.assertLess(crv_prop.raw_windfactor, 1.0)
+    self.assertGreater(crv_prop.raw_windfactor, 0.995)
+
 
 class TestLearnVersion(unittest.TestCase):
-  """LEARN_VERSION must be 3 (Wave 4 coast-gating and non-ratchet semantics)."""
+  """LEARN_VERSION must be 4 (Wave 5 CR-V crawl freeze and proportional windfactor)."""
 
   def test_version(self):
-    self.assertEqual(LEARN_VERSION, 3)
+    self.assertEqual(LEARN_VERSION, 4)
 
 
 if __name__ == "__main__":

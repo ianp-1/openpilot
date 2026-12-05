@@ -10,7 +10,8 @@ from pathlib import Path
 ID4_DEFAULT_CAMERA_OFFSET_M = 0.10
 LEGACY_ID4_CAMERA_OFFSET_M = 0.11
 ID4_DEFAULT_MOUNT_ROLL_OFFSET_DEG = -1.45
-CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG = 0.8
+CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG = 1.25
+LEGACY_CRV_MOUNT_ROLL_OFFSETS_DEG = (0.0, 0.8)
 LIVE_CALIBRATION_KEYS = (
   "CalibrationParams",
   "LiveParametersV2",
@@ -116,7 +117,7 @@ def _resolve_mount_roll_offset_deg(fp: str, saved_roll) -> float:
     try:
       val = float(saved_roll)
       if math.isfinite(val):
-        if str(fp) == "HONDA_CRV_5G" and math.isclose(val, 0.0, abs_tol=1e-4):
+        if str(fp) == "HONDA_CRV_5G" and any(math.isclose(val, legacy, abs_tol=1e-4) for legacy in LEGACY_CRV_MOUNT_ROLL_OFFSETS_DEG):
           return CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG
         return val
     except (TypeError, ValueError):

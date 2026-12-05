@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_dup
 from openpilot.selfdrive.controls.lib.blotv2 import JERK_SCALE_MIN, BLoTv2Supervisor, model_predicted_acceleration
 from openpilot.selfdrive.controls.lib.longitudinal_lead import LeadObservation
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
+  is_honda_crv_5g,
   get_far_follow_output_slew_rates,
   get_follow_prebrake_min_headway,
   get_honda_accord_lead_departure_tune,
@@ -537,6 +538,9 @@ MANUAL_STOP_RESUME_OVERRIDE_TIME = 6.0
 MANUAL_STOP_RESUME_OVERRIDE_MAX_SPEED = 2.0
 
 def get_planner_v_ego(CP, car_state):
+  if is_honda_crv_5g(CP):
+    return float(car_state.vEgo)
+
   v_ego = max(car_state.vEgo, car_state.vEgoCluster)
 
   is_gm = getattr(CP, "carName", "") == "gm" or getattr(CP, "brand", "") == "gm"
@@ -851,6 +855,10 @@ class LongitudinalPlanner:
     # cap correct, not gentle. A spurious aLeadK still dominates it; that is an input problem, and
     # deliberately not something this function pretends to solve.
     required_decel = (closing_speed ** 2) / (2.0 * available_gap) + 0.7 * lead_brake
+    if is_honda_crv_5g(self.CP) and lead_brake > 0.0:
+      lead_stop_dist = (lead_speed ** 2) / (2.0 * lead_brake)
+      finite_stop_decel = (float(v_ego) ** 2) / (2.0 * (available_gap + lead_stop_dist))
+      required_decel = min(required_decel, max((closing_speed ** 2) / (2.0 * available_gap), finite_stop_decel))
 
     decel_ramp = float(np.clip((required_decel - CLOSE_LEAD_BRAKE_CAP_RAMP_MIN) /
                                (CLOSE_LEAD_BRAKE_CAP_RAMP_FULL - CLOSE_LEAD_BRAKE_CAP_RAMP_MIN), 0.0, 1.0))
@@ -2841,6 +2849,8 @@ class LongitudinalPlanner:
       close_lead_brake_cap = min(close_lead_caps)
       if not reset_state:
         close_lead_brake_cap = self._slew_engage_post_mpc_cap(close_lead_brake_cap, prev_output_a_target)
+        if is_honda_crv_5g(self.CP) and close_lead_brake_cap > -2.0:
+          close_lead_brake_cap = max(close_lead_brake_cap, prev_output_a_target - 3.5 * self.dt)
       self.a_desired = min(self.a_desired, close_lead_brake_cap)
       output_a_target = min(output_a_target, close_lead_brake_cap)
     elif (
@@ -3203,6 +3213,7 @@ class LongitudinalPlanner:
       post_departure=post_departure_bypass,
       blocked=bool(output_should_stop or vision_low_speed_stop_active or close_lead_caps),
       panic_bypass=panic_bypass,
+      relax_catchup=is_honda_crv_5g(self.CP),
     )
     comfort_follow_lead = follow_result.lead
     comfort_lead = follow_result.lead
