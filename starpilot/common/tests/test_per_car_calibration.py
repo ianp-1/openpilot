@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from openpilot.starpilot.common.per_car_calibration import (
+  CRV_DEFAULT_CAMERA_OFFSET_M,
   CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG,
   ID4_DEFAULT_CAMERA_OFFSET_M,
   ID4_DEFAULT_MOUNT_ROLL_OFFSET_DEG,
@@ -56,7 +57,7 @@ def test_per_car_calibration_banks_and_restores_across_crv_and_id4(tmp_path):
 
   # 1. CR-V first boot
   assert sync_per_car_calibration(params, None, crv_cp, bank_path=bank_path) is None
-  assert params.get_float("CameraOffset") == 0.0
+  assert params.get_float("CameraOffset") == CRV_DEFAULT_CAMERA_OFFSET_M
   params.put("CalibrationParams", b"crv-cal")
   params.put("LiveParametersV2", b"crv-lp")
   params.put("LiveDelay", b"crv-delay")
@@ -74,13 +75,13 @@ def test_per_car_calibration_banks_and_restores_across_crv_and_id4(tmp_path):
   params.put("LiveDelay", b"id4-delay")
   params.put_float("CameraOffset", 0.09)
 
-  # 3. Swap ID.4 -> CR-V: restores CR-V blobs + 0.0, returns CR-V CarParamsPrevRoute
+  # 3. Swap ID.4 -> CR-V: restores CR-V blobs + 0.08, returns CR-V CarParamsPrevRoute
   prev_out = sync_per_car_calibration(params, id4_cp, crv_cp, bank_path=bank_path)
   assert prev_out == crv_cp.to_bytes()
   assert params.get("CalibrationParams") == b"crv-cal"
   assert params.get("LiveParametersV2") == b"crv-lp"
   assert params.get("LiveDelay") == b"crv-delay"
-  assert params.get_float("CameraOffset") == 0.0
+  assert params.get_float("CameraOffset") == CRV_DEFAULT_CAMERA_OFFSET_M
 
   # 4. Swap CR-V -> ID.4: restores ID.4 blobs + custom 0.09 CameraOffset on frame 0
   prev_out = sync_per_car_calibration(params, crv_cp, id4_cp, bank_path=bank_path)
@@ -171,3 +172,24 @@ def test_per_car_mount_roll_offset_is_isolated_and_preserves_manual_override(tmp
 
   sync_per_car_calibration(params, crv_cp, id4_cp, bank_path=bank_path)
   assert get_mount_roll_offset_deg(params, "VOLKSWAGEN_ID4_MK1", bank_path=bank_path) == -1.6
+
+
+def test_legacy_crv_camera_offset_migrates_without_stomping_user_override(tmp_path):
+  import json
+  params = _MemoryParams(tmp_path)
+  bank_path = tmp_path / "per_car_calibration.json"
+  crv_cp = _StubCP("HONDA_CRV_5G", brand="honda")
+
+  bank_path.write_text(json.dumps({
+    "version": 1,
+    "cars": {
+      "HONDA_CRV_5G": {"blobs": {}, "camera_offset": 0.0, "mount_roll_offset_deg": 0.8},
+    },
+  }, indent=2), encoding="utf-8")
+  params.put_float("CameraOffset", 0.0)
+  sync_per_car_calibration(params, crv_cp, crv_cp, bank_path=bank_path)
+  assert params.get_float("CameraOffset") == CRV_DEFAULT_CAMERA_OFFSET_M
+
+  params.put_float("CameraOffset", 0.05)
+  sync_per_car_calibration(params, crv_cp, crv_cp, bank_path=bank_path)
+  assert params.get_float("CameraOffset") == 0.05

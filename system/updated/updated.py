@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import atexit
 import os
 import re
 import datetime
@@ -22,6 +23,7 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.system.hardware import AGNOS, HARDWARE
 from openpilot.system.version import get_build_metadata
 
+from openpilot.starpilot.common.home_wifi import HomeWifiKeeper, tend as tend_home_wifi
 from openpilot.starpilot.common.starpilot_variables import BACKUP_PATH, get_starpilot_toggles
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
@@ -507,6 +509,30 @@ def main() -> None:
 
     # StarPilot variables
     params_memory = Params(memory=True)
+
+    home_wifi_stop = threading.Event()
+    home_wifi_thread = None
+    if not os.getenv("PC"):
+      def home_wifi_loop() -> None:
+        keeper = HomeWifiKeeper(lambda event, **fields: cloudlog.event(event, **fields))
+        try:
+          while not home_wifi_stop.is_set():
+            try:
+              tend_home_wifi(
+                keeper,
+                time.monotonic(),
+                lambda: params.get_bool("IsOffroad"),
+                lambda: params.get_bool("TetheringEnabled") or Path("/sys/class/net/ap0").exists(),
+              )
+            except Exception:
+              cloudlog.exception("home_wifi_failed")
+            home_wifi_stop.wait(5.0)
+        finally:
+          keeper.close()
+
+      home_wifi_thread = threading.Thread(target=home_wifi_loop, daemon=True)
+      home_wifi_thread.start()
+      atexit.register(lambda: (home_wifi_stop.set(), home_wifi_thread.join(timeout=2.0)))
 
     while True:
       wait_helper.ready_event.clear()

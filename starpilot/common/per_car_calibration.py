@@ -9,6 +9,8 @@ from pathlib import Path
 
 ID4_DEFAULT_CAMERA_OFFSET_M = 0.10
 LEGACY_ID4_CAMERA_OFFSET_M = 0.11
+CRV_DEFAULT_CAMERA_OFFSET_M = 0.08
+LEGACY_CRV_CAMERA_OFFSETS_M = (0.0,)
 ID4_DEFAULT_MOUNT_ROLL_OFFSET_DEG = -1.45
 CRV_DEFAULT_MOUNT_ROLL_OFFSET_DEG = 1.25
 LEGACY_CRV_MOUNT_ROLL_OFFSETS_DEG = (0.0, 0.8)
@@ -21,7 +23,12 @@ LIVE_CALIBRATION_KEYS = (
 
 
 def default_camera_offset_for_car(car_fingerprint: str) -> float:
-  return ID4_DEFAULT_CAMERA_OFFSET_M if str(car_fingerprint).startswith("VOLKSWAGEN_ID4") else 0.0
+  fp = str(car_fingerprint)
+  if fp.startswith("VOLKSWAGEN_ID4"):
+    return ID4_DEFAULT_CAMERA_OFFSET_M
+  if fp == "HONDA_CRV_5G":
+    return CRV_DEFAULT_CAMERA_OFFSET_M
+  return 0.0
 
 
 def default_mount_roll_offset_deg_for_car(car_fingerprint: str) -> float:
@@ -109,6 +116,8 @@ def _resolve_camera_offset(fp: str, saved_cam) -> float:
   saved = float(saved_cam)
   if fp.startswith("VOLKSWAGEN_ID4") and math.isclose(saved, LEGACY_ID4_CAMERA_OFFSET_M, abs_tol=1e-4):
     return ID4_DEFAULT_CAMERA_OFFSET_M
+  if str(fp) == "HONDA_CRV_5G" and any(math.isclose(saved, legacy, abs_tol=1e-4) for legacy in LEGACY_CRV_CAMERA_OFFSETS_M):
+    return CRV_DEFAULT_CAMERA_OFFSET_M
   return saved
 
 
@@ -158,6 +167,7 @@ def sync_per_car_calibration(params, prev_cp_bytes, curr_cp, *, bank_path: Path 
     curr_entry["blobs"] = _encode_blobs(live_blobs)
     prev_cam = curr_entry.get("camera_offset")
     is_id4 = curr_fp.startswith("VOLKSWAGEN_ID4")
+    is_crv = curr_fp == "HONDA_CRV_5G"
     if cur_cam is None:
       target_cam = _resolve_camera_offset(curr_fp, prev_cam)
       params.put_float("CameraOffset", target_cam)
@@ -168,6 +178,11 @@ def sync_per_car_calibration(params, prev_cp_bytes, curr_cp, *, bank_path: Path 
     ):
       params.put_float("CameraOffset", ID4_DEFAULT_CAMERA_OFFSET_M)
       curr_entry["camera_offset"] = ID4_DEFAULT_CAMERA_OFFSET_M
+    elif is_crv and math.isclose(cur_cam, 0.0, abs_tol=1e-4) and (
+      prev_cam is None or any(math.isclose(float(prev_cam), legacy, abs_tol=1e-4) for legacy in LEGACY_CRV_CAMERA_OFFSETS_M)
+    ):
+      params.put_float("CameraOffset", CRV_DEFAULT_CAMERA_OFFSET_M)
+      curr_entry["camera_offset"] = CRV_DEFAULT_CAMERA_OFFSET_M
     else:
       curr_entry["camera_offset"] = float(cur_cam)
     curr_entry["mount_roll_offset_deg"] = _resolve_mount_roll_offset_deg(curr_fp, curr_entry.get("mount_roll_offset_deg"))

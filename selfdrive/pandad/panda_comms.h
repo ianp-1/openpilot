@@ -47,11 +47,13 @@ public:
   void cleanup();
 
   static std::vector<std::string> list();
+  static constexpr int BULK_WRITE_TIMEOUT_LIMIT = 10;
 
 private:
   libusb_context *ctx = NULL;
   libusb_device_handle *dev_handle = NULL;
   std::recursive_mutex hw_lock;
+  int write_timeouts = 0;
   void handle_usb_issue(int err, const char func[]);
 };
 

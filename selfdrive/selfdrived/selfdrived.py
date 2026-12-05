@@ -252,6 +252,9 @@ class SelfdriveD:
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
+    self.prev_lane_change_state = LaneChangeState.off
+    self.prev_lane_change_direction = LaneChangeDirection.none
+    self.bsm_abort_alert_timer = 0.0
     self.distance_traveled = 0
     self.last_functional_fan_frame = 0
     self.events_prev = []
@@ -641,8 +644,27 @@ class SelfdriveD:
       vasm_left, vasm_right = get_fresh_vasm_state(self.params_memory)
     combined_left_bsm = CS.leftBlindspot or vasm_left
     combined_right_bsm = CS.rightBlindspot or vasm_right
-    if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
-      direction = self.sm['modelV2'].meta.laneChangeDirection
+    lc_state = self.sm['modelV2'].meta.laneChangeState
+    lc_dir = self.sm['modelV2'].meta.laneChangeDirection
+    self.bsm_abort_alert_timer = max(0.0, self.bsm_abort_alert_timer - DT_CTRL)
+    if lc_state in (LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting):
+      self.bsm_abort_alert_timer = 0.0
+    elif self.prev_lane_change_state == LaneChangeState.laneChangeStarting and lc_state == LaneChangeState.off:
+      target_bsm = (
+        (combined_left_bsm and self.prev_lane_change_direction == LaneChangeDirection.left) or
+        (combined_right_bsm and self.prev_lane_change_direction == LaneChangeDirection.right)
+      )
+      if target_bsm:
+        self.bsm_abort_alert_timer = 3.0
+    self.prev_lane_change_state = lc_state
+    self.prev_lane_change_direction = lc_dir
+
+    if self.bsm_abort_alert_timer > 0.0:
+      blindspot_alert_added = True
+      self.starpilot_events.add(StarPilotEventName.laneChangeBlockedLoud)
+
+    if lc_state == LaneChangeState.preLaneChange:
+      direction = lc_dir
       if (combined_left_bsm and direction == LaneChangeDirection.left) or \
          (combined_right_bsm and direction == LaneChangeDirection.right):
         blindspot_alert_added = True

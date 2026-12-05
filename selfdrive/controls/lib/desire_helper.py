@@ -12,6 +12,10 @@ LaneChangeDirection = log.LaneChangeDirection
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
+LANE_CHANGE_START_TIME = 0.5
+# Target-side BSM increasingly sees the lane beyond the target lane past ~3 s.
+LANE_CHANGE_ABORT_WINDOW_S = 3.0
+ABORT_ALERT_S = 3.0
 LANE_CHANGE_NUDGE_TORQUE_THRESHOLD = 1200
 NAV_TURN_DISTANCE_SPEED_BREAKPOINTS = [0.0, 5.0, 10.0]
 NAV_TURN_DISTANCE_BREAKPOINTS = [20.0, 25.0, 30.0]
@@ -62,6 +66,8 @@ class DesireHelper:
     self.desire = log.Desire.none
 
     self.lane_change_completed = False
+    self.abort_latched = False
+    self.abort_alert_timer = 0.0
 
     self.lane_change_wait_timer = 0.0
     self.nav_desires_allowed = False
@@ -239,9 +245,16 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
+  @property
+  def aborted_alert_active(self) -> bool:
+    return self.abort_alert_timer > 0.0
+
   def update(self, carstate, lateral_active, lane_change_prob, starpilotPlan, starpilot_toggles, controls_enabled=None):
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
+    self.abort_alert_timer = max(0.0, self.abort_alert_timer - DT_MDL)
+    if not carstate.leftBlinker and not carstate.rightBlinker:
+      self.abort_latched = False
     below_lane_change_speed = v_ego < starpilot_toggles.minimum_lane_change_speed
 
     cruise_state = getattr(carstate, "cruiseState", None)
@@ -251,14 +264,16 @@ class DesireHelper:
     lane_changes_allowed &= not getattr(starpilot_toggles, "lane_changes_require_cruise", False) or bool(getattr(cruise_state, "enabled", False))
 
     lane_change_time_max = getattr(starpilot_toggles, 'lane_change_time_max', LANE_CHANGE_TIME_MAX)
+    abort_on_blindspot = bool(getattr(starpilot_toggles, 'abort_on_blindspot', True))
     if not lateral_active or self.lane_change_timer > lane_change_time_max or not lane_changes_allowed:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
     else:
       # LaneChangeState.off
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed and not self.abort_latched:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_ll_prob = 1.0
+        self.abort_alert_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
 
@@ -295,6 +310,7 @@ class DesireHelper:
           self.lane_change_completed = starpilot_toggles.one_lane_change
 
           self.lane_change_wait_timer = 0.0
+          self.abort_alert_timer = 0.0
 
         self.lane_change_wait_timer += DT_MDL
 
@@ -303,8 +319,25 @@ class DesireHelper:
         # fade out over .5s
         self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
 
+        target_blindspot = (
+          bool(carstate.leftBlindspot)
+          if self.lane_change_direction == LaneChangeDirection.left
+          else bool(carstate.rightBlindspot)
+        )
+        aborted = False
+        if abort_on_blindspot and target_blindspot and self.lane_change_timer <= LANE_CHANGE_ABORT_WINDOW_S:
+          aborted = True
+          self.lane_change_state = LaneChangeState.off
+          self.lane_change_direction = LaneChangeDirection.none
+          self.lane_change_timer = 0.0
+          self.lane_change_wait_timer = 0.0
+          self.lane_change_ll_prob = 1.0
+          self.lane_change_completed = True
+          self.abort_latched = True
+          self.abort_alert_timer = ABORT_ALERT_S
+
         # 98% certainty
-        if lane_change_prob < 0.02 and self.lane_change_ll_prob < 0.01:
+        if not aborted and lane_change_prob < 0.02 and self.lane_change_ll_prob < 0.01:
           self.lane_change_state = LaneChangeState.laneChangeFinishing
 
       # LaneChangeState.laneChangeFinishing

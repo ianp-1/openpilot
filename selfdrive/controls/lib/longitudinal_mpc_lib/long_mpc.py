@@ -113,6 +113,11 @@ IDENTICAL_RADAR_DUPLICATE_CRUISE_BIAS_MAX_LEAD_BRAKE = 0.25
 IDENTICAL_RADAR_DUPLICATE_CRUISE_BIAS_MAX_PULLAWAY_SPEED = 0.75
 IDENTICAL_RADAR_DUPLICATE_CRUISE_BIAS_MAX = 10.0
 
+RADAR_LEAD_DECEL_FROM = -0.5
+RADAR_LEAD_FLOOR = -1.0
+RADAR_LEAD_FLOOR_S = 0.7
+RADAR_LEAD_CALM_S = 0.5
+
 # Function to get parameter value based on current speed
 def get_speed_based_param(speed_mph, param_array):
   """Get parameter value based on current speed using smooth interpolation"""
@@ -178,6 +183,10 @@ def build_model_lead_trajectory(model_lead, radar_lead, v_ego):
   raw_d_rel = float(getattr(radar_lead, "dRel", float("nan")))
   raw_v_lead = float(getattr(radar_lead, "vLead", float("nan")))
   if not np.isfinite(raw_d_rel) or not np.isfinite(raw_v_lead):
+    return None
+
+  # A predicted departure cannot override a radar lead still measured stopped.
+  if bool(getattr(radar_lead, "radar", False)) and raw_v_lead < 0.5:
     return None
 
   # The model path is a comfort prediction, not the raw safety measurement.
@@ -453,6 +462,10 @@ class LongitudinalMpc:
     # Initialize acceleration limits to prevent AttributeError
     self.cruise_min_a = ACCEL_MIN
     self.max_a = min(ACCEL_MAX, 1.2)
+    self.enable_radar_lead_floor = False
+    self._radar_floor_on = True
+    self._radar_floored = False
+    self._radar_decel: dict[int, list[float | None]] = {}
     self.reset()
 
   def reset(self):
@@ -478,6 +491,9 @@ class LongitudinalMpc:
     self.status = False
     self.crash_cnt = 0.0
     self.solution_status = 0
+    self._radar_floored = False
+    if hasattr(self, "_radar_decel"):
+      self._radar_decel.clear()
     # timers
     self.solve_time = 0.0
     self.time_qp_solution = 0.0
@@ -627,6 +643,34 @@ class LongitudinalMpc:
     lead_xv = np.column_stack((x_lead_traj, v_lead_traj))
     return lead_xv
 
+  _radar_floor_on = True
+  _radar_floored = False
+  enable_radar_lead_floor = False
+
+  def radar_lead_accel(self, lead):
+    """Floor young radar-lead decel for MPC extrapolation without changing published aLeadK."""
+    a = lead.aLeadK
+    tid = int(getattr(lead, "radarTrackId", -1))
+    if tid < 0:
+      return a
+    decel_map = self.__dict__.setdefault("_radar_decel", {})
+    if tid not in decel_map and len(decel_map) >= 64:
+      decel_map.pop(next(iter(decel_map)))
+    st = decel_map.setdefault(tid, [None, 0.0])
+    st[1] = st[1] + DT_MDL if a > RADAR_LEAD_DECEL_FROM else 0.0
+    if st[0] is not None and st[1] >= RADAR_LEAD_CALM_S - 1e-9:
+      st[0] = None
+    if st[0] is None:
+      if a > RADAR_LEAD_DECEL_FROM:
+        return a
+      st[0] = 0.0
+    else:
+      st[0] += DT_MDL
+    if st[0] < RADAR_LEAD_FLOOR_S and a < RADAR_LEAD_FLOOR:
+      self._radar_floored = True
+      return RADAR_LEAD_FLOOR
+    return a
+
   def process_lead(self, lead, tracking_lead=True, t_follow=None, *, lead_index=0,
                    smooth_duplicate_vision=False, model_lead=None):
     v_ego = self.x0[1]
@@ -640,7 +684,7 @@ class LongitudinalMpc:
     if lead_active:
       x_lead = lead.dRel
       v_lead = lead.vLead
-      a_lead = lead.aLeadK
+      a_lead = self.radar_lead_accel(lead) if (getattr(lead, "radar", False) and self.enable_radar_lead_floor and self._radar_floor_on) else lead.aLeadK
       a_lead_tau = lead.aLeadTau
       a_lead = soften_far_radar_lead_accel(x_lead, v_lead, a_lead, v_ego,
                                            get_T_FOLLOW() if t_follow is None else t_follow,
@@ -935,15 +979,94 @@ class LongitudinalMpc:
     lead_two = radarstate.leadTwo
     self.status = tracking_lead and (lead_one.status or lead_two.status)
     model_leads = getattr(modelV2, "leadsV3", ()) if modelV2 is not None else ()
+    self._radar_floored = False
     lead_xv_0 = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
                                   smooth_duplicate_vision=smooth_duplicate_vision,
                                   model_lead=model_leads[0] if len(model_leads) > 0 else None)
+    lead_xv_crash = lead_xv_0
+    floored = self._radar_floored
+    if floored:
+      self._radar_floor_on = False
+      try:
+        lead_xv_crash = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
+                                          smooth_duplicate_vision=smooth_duplicate_vision,
+                                          model_lead=model_leads[0] if len(model_leads) > 0 else None)
+      finally:
+        self._radar_floor_on = True
     lead_xv_1 = self.process_lead(lead_two, tracking_lead, t_follow=t_follow, lead_index=1,
                                   smooth_duplicate_vision=smooth_duplicate_vision,
                                   model_lead=model_leads[1] if len(model_leads) > 1 else None)
     # Published for offline analysis of the trajectories the MPC actually solved against.
     self.lead_xv_0 = lead_xv_0
     self.lead_xv_1 = lead_xv_1
+
+    prev_a0 = self.prev_a.copy()
+    x_in, v_in, a_in, j_in = (x.copy(), v.copy(), a.copy(), j.copy()) if floored else (x, v, a, j)
+    self._solve(
+      lead_xv_0, lead_xv_1, lead_one, lead_two, v_cruise, x, v, a, j, t_follow,
+      tracking_lead, optional_far_lead_comfort, stop_x, silverado_early_follow,
+      lead_obstacle_bias, tracked_lead_catchup_headway_margins,
+      tracked_lead_catchup_bias_gain, tracked_lead_catchup_bias_cap,
+      tracked_lead_catchup_speed_range, tracked_lead_catchup_fade_margins,
+      tracked_lead_catchup_cruise_error_full,
+    )
+    if floored and self._crash_hit(lead_xv_crash, lead_one, v_ego):
+      keep = (
+        self.params.copy(), self.x_sol.copy(), self.u_sol.copy(), self.prev_a.copy(),
+        self.solution_status, self.solve_time, self.source,
+      )
+      self.prev_a = prev_a0
+      self._solve(
+        lead_xv_crash, lead_xv_1, lead_one, lead_two, v_cruise, x_in, v_in, a_in, j_in, t_follow,
+        tracking_lead, optional_far_lead_comfort, stop_x, silverado_early_follow,
+        lead_obstacle_bias, tracked_lead_catchup_headway_margins,
+        tracked_lead_catchup_bias_gain, tracked_lead_catchup_bias_cap,
+        tracked_lead_catchup_speed_range, tracked_lead_catchup_fade_margins,
+        tracked_lead_catchup_cruise_error_full,
+      )
+      hit = self._crash_hit(lead_xv_crash, lead_one, v_ego)
+      (self.params, self.x_sol, self.u_sol, self.prev_a,
+       self.solution_status, self.solve_time, self.source) = keep
+      self.v_solution, self.a_solution, self.j_solution = self.x_sol[:, 1], self.x_sol[:, 2], self.u_sol[:, 0]
+      for i in range(N + 1):
+        self.solver.set(i, "x", self.x_sol[i])
+      for i in range(N):
+        self.solver.set(i, "u", self.u_sol[i])
+    else:
+      hit = self._crash_hit(lead_xv_0, lead_one, v_ego)
+    self.crash_cnt = self.crash_cnt + 1 if hit else 0
+
+  def _crash_hit(self, lead_xv, lead_one, v_ego: float) -> bool:
+    return bool(
+      np.any(lead_xv[FCW_IDXS, 0] - self.x_sol[FCW_IDXS, 0] < CRASH_DISTANCE) and
+      should_trigger_planner_fcw(lead_one, v_ego)
+    )
+
+  def _solve(
+    self,
+    lead_xv_0,
+    lead_xv_1,
+    lead_one,
+    lead_two,
+    v_cruise,
+    x,
+    v,
+    a,
+    j,
+    t_follow,
+    tracking_lead,
+    optional_far_lead_comfort,
+    stop_x,
+    silverado_early_follow,
+    lead_obstacle_bias,
+    tracked_lead_catchup_headway_margins,
+    tracked_lead_catchup_bias_gain,
+    tracked_lead_catchup_bias_cap,
+    tracked_lead_catchup_speed_range,
+    tracked_lead_catchup_fade_margins,
+    tracked_lead_catchup_cruise_error_full,
+  ):
+    v_ego = self.x0[1]
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
@@ -1093,11 +1216,6 @@ class LongitudinalMpc:
     self.params[:,4] = t_follow
 
     self.run()
-    if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and
-            should_trigger_planner_fcw(lead_one, v_ego)):
-      self.crash_cnt += 1
-    else:
-      self.crash_cnt = 0
 
     # Check if it got within lead comfort range
     # TODO This should be done cleaner

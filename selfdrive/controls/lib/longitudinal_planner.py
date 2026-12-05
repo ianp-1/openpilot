@@ -2,11 +2,14 @@
 import math
 import numpy as np
 import time
+from cereal import log
 import cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.bosch_a_ghost import GhostLetoff, apply_ghost_letoff
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.common.model_versions import is_tinygrad_model_version
 from openpilot.starpilot.common.starpilot_variables import get_longitudinal_actuator_delay
@@ -617,6 +620,9 @@ class LongitudinalPlanner:
     self.close_lead_brake_cap_value = 0.0
     self.lead_geometry_required_accel = 0.0
     self.mpc = LongitudinalMpc(dt=dt)
+    self.mpc.enable_radar_lead_floor = is_honda_crv_5g(CP)
+    self.bosch_a_ghost = GhostLetoff(dt)
+    self.curve_speed = CurveSpeed(dt)
     self.fcw = False
     self.dt = dt
     self.model_allow_throttle = True
@@ -2653,7 +2659,12 @@ class LongitudinalPlanner:
       output_a_target_mpc, output_should_stop_mpc = get_accel_from_plan(
         self.v_desired_trajectory, self.a_desired_trajectory,
         action_t=action_t, vEgoStopping=starpilot_toggles.vEgoStopping)
-      output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
+      if self.mode == 'blended':
+        curve_offset = self.curve_speed.update(sm['modelV2'], float(getattr(sm['liveParameters'], 'roll', 0.0)))
+      else:
+        self.curve_speed.reset()
+        curve_offset = 0.0
+      output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
       output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
       if self.mode == 'acc' or self.generation == 'v9':
@@ -3436,6 +3447,8 @@ class LongitudinalPlanner:
       output_a_target = accord_stop_go_target
 
     if reset_state:
+      self.bosch_a_ghost.reset()
+      self.curve_speed.reset()
       self.a_desired = reset_a_desired
       self.v_desired_filter.x = reset_v_desired
       self.last_mpc_a_target = reset_a_desired
@@ -3445,6 +3458,43 @@ class LongitudinalPlanner:
       self.lc_merge_boost_active = False
       self.engage_cap_slew_remaining = 0.0
     else:
+      if sm['carState'].standstill:
+        self.bosch_a_ghost.reset()
+      elif is_honda_crv_5g(self.CP):
+        raw_y = {
+          int(getattr(lead, "radarTrackId", -1)): float(getattr(lead, "yRel", 0.0))
+          for lead in (self.lead_one, self.lead_two)
+          if lead.status and int(getattr(lead, "radarTrackId", -1)) >= 0
+        }
+        model_leads = getattr(sm['modelV2'], 'leadsV3', ())
+        model_lead0 = (
+          (float(model_leads[0].prob), float(model_leads[0].x[0]))
+          if len(model_leads) > 0 and len(model_leads[0].x) > 0
+          else None
+        )
+        ghost_skip = (
+          sm['modelV2'].meta.laneChangeState != log.LaneChangeState.off or
+          bool(getattr(sm['carState'], 'leftBlinker', False)) or
+          bool(getattr(sm['carState'], 'rightBlinker', False)) or
+          bool(getattr(sm['carState'], 'gasPressed', False))
+        )
+        ghost_out = apply_ghost_letoff(
+          self.bosch_a_ghost,
+          prev_output_a_target,
+          output_a_target,
+          self.dt,
+          lead_one=self.lead_one,
+          v_ego=scene_v_ego,
+          raw_y=raw_y,
+          model_lead0=model_lead0,
+          skip=ghost_skip,
+        )
+        if ghost_out != output_a_target:
+          output_a_target = ghost_out
+          if self.bosch_a_ghost.lift is not None and output_a_target > self.a_desired:
+            self.a_desired = output_a_target
+          elif self.bosch_a_ghost.no_gas:
+            self.a_desired = min(self.a_desired, output_a_target)
       self.output_a_target = output_a_target
       self.output_should_stop = bool(output_should_stop or vision_low_speed_stop_active)
       self.engage_cap_slew_remaining = max(0.0, self.engage_cap_slew_remaining - self.dt)

@@ -37,7 +37,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import (
   get_honda_accord_steer_ratio_scale,
 )
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.car.cruise_state import should_cancel_stock_cruise
+from openpilot.selfdrive.car.cruise_state import PcmEngagement, should_cancel_stock_cruise
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, get_car_lateral_smooth_seconds
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -414,6 +414,7 @@ class Controls:
     self.pm = messaging.PubMaster(['carControl', 'controlsState', 'starpilotLateralState'])
 
     self.steer_limited_by_safety = False
+    self.pcm_engagement = PcmEngagement()
     self.curvature = 0.0
     self.desired_curvature = 0.0
     # First-order hold on the model action; see the ramp in state_control().
@@ -1006,7 +1007,10 @@ class Controls:
       CC.enabled,
       self.sm['starpilotCarState'].alwaysOnLateralEnabled,
     )
-    cancel_requested = should_cancel_stock_cruise(self.CP, CS.cruiseState.enabled, CC.enabled)
+    if not hasattr(self, 'pcm_engagement'):
+      self.pcm_engagement = PcmEngagement()
+    declined = self.pcm_engagement.declined(CS.cruiseState.enabled, CC.enabled)
+    cancel_requested = should_cancel_stock_cruise(self.CP, CS.cruiseState.enabled, CC.enabled or not declined)
     CC.cruiseControl.cancel = cancel_requested and not pacifica_hybrid_aol
 
     legacy_resume_hack = False

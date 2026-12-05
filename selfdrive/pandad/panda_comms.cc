@@ -188,10 +188,15 @@ int PandaUsbHandle::bulk_write(unsigned char endpoint, unsigned char* data, int 
     // and libusb will try again. After 5ms, it will time out. We will drop the messages.
     err = libusb_bulk_transfer(dev_handle, endpoint, data, length, &transferred, timeout);
 
-    if (err == LIBUSB_ERROR_TIMEOUT) {
-      LOGW("Transmit buffer full");
+    if (err == 0 && length == transferred) {
+      write_timeouts = 0;
+    } else if (err == LIBUSB_ERROR_TIMEOUT && transferred == 0 && ++write_timeouts < BULK_WRITE_TIMEOUT_LIMIT) {
+      LOGW("Transmit buffer full (%d consecutive timeouts), batch dropped", write_timeouts);
       break;
-    } else if (err != 0 || length != transferred) {
+    } else {
+      if (err == 0) {
+        err = LIBUSB_ERROR_IO;
+      }
       handle_usb_issue(err, __func__);
     }
   } while (err != 0 && connected);
