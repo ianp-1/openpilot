@@ -11,6 +11,8 @@ from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.carcontroller import (
   BOSCH_BRAKE_FORCE_ON,
   BOSCH_BRAKE_FORCE_RELEASE,
+  CRV_BOSCH_BRAKE_FORCE_ON,
+  CRV_BOSCH_BRAKE_FORCE_RELEASE,
   CarController,
   get_eps_modified_steering_pressed,
   get_honda_bosch_gas_lookup,
@@ -95,6 +97,33 @@ class TestHondaFingerprint:
 
     braking = update_honda_bosch_braking(braking, BOSCH_BRAKE_FORCE_RELEASE + 0.01, False, True)
     assert not braking
+
+  def test_crv_bosch_braking_widens_coast_band_without_delaying_strong_brake(self):
+    assert CRV_BOSCH_BRAKE_FORCE_ON == pytest.approx(-0.22)
+    assert CRV_BOSCH_BRAKE_FORCE_RELEASE == pytest.approx(-0.06)
+    # Mild decel (-0.16) stays in engine-brake coast without snapping into VSA hydraulics
+    assert update_honda_bosch_braking(
+      False, -0.16, False, True,
+      brake_force_on=CRV_BOSCH_BRAKE_FORCE_ON,
+      brake_force_release=CRV_BOSCH_BRAKE_FORCE_RELEASE,
+    ) is False
+    # Deeper decel (< -0.22) latches braking and holds until above -0.06
+    braking = update_honda_bosch_braking(
+      False, -0.23, False, True,
+      brake_force_on=CRV_BOSCH_BRAKE_FORCE_ON,
+      brake_force_release=CRV_BOSCH_BRAKE_FORCE_RELEASE,
+    )
+    assert braking is True
+    assert update_honda_bosch_braking(
+      braking, -0.10, False, True,
+      brake_force_on=CRV_BOSCH_BRAKE_FORCE_ON,
+      brake_force_release=CRV_BOSCH_BRAKE_FORCE_RELEASE,
+    ) is True
+    assert update_honda_bosch_braking(
+      braking, -0.05, False, True,
+      brake_force_on=CRV_BOSCH_BRAKE_FORCE_ON,
+      brake_force_release=CRV_BOSCH_BRAKE_FORCE_RELEASE,
+    ) is False
 
   def test_bosch_braking_preserves_stopping_and_resets_inactive(self):
     assert update_honda_bosch_braking(False, 0.5, True, True)

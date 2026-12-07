@@ -474,7 +474,7 @@ class LongControl:
         self.last_output_accel, a_target, error, CS.vEgo, accel_limits,
       )
       leaving_experimental = self.transitioning and self.prev_mode == 'blended' and self.current_mode == 'acc'
-      if leaving_experimental:
+      if leaving_experimental or (self.is_crv_5g and a_target < -0.1 and error < 0.0):
         freeze_integrator = True
       raw_output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=feedforward,
                                          freeze_integrator=freeze_integrator)
@@ -483,6 +483,8 @@ class LongControl:
           raw_output_accel = (raw_output_accel - self.pid.f) * self.honda_long_pid_tune_scale + self.pid.f
         else:
           raw_output_accel *= self.honda_long_pid_tune_scale
+      if self.is_crv_5g and a_target < -0.1:
+        raw_output_accel = max(raw_output_accel, float(a_target) - 0.15)
       raw_output_accel = self._cap_positive_output_on_negative_target(raw_output_accel, a_target, error, CS)
       raw_output_accel = self.vehicle_tuning.apply_pedal_long_brake_bias(raw_output_accel, a_target, CS)
       raw_output_accel = self.vehicle_tuning.apply_bolt_start_handoff_floor(

@@ -1873,3 +1873,53 @@ def test_volkswagen_meb_hold_type_early_exit_guard_and_release():
   cs, cc = make_inputs(0.09, False, LongCtrlState.pid, 0.10)
   _, _, hold_type, _ = sm.update(cs, cc, 0.10)
   assert hold_type == ramp
+
+
+def test_crv_5g_bosch_braking_pid_limits_overshoot_and_freezes_negative_i():
+  crv_cp = make_longcontrol_cp(
+    brand="honda",
+    carFingerprint=HONDA_CAR.HONDA_CRV_5G,
+    stopAccel=-2.0,
+    stoppingDecelRate=0.1,
+    vEgoStarting=0.5,
+    vEgoStopping=0.5,
+  )
+  crv_cp.longitudinalTuning.kpBP = [0.0, 35.0]
+  crv_cp.longitudinalTuning.kpV = [0.25, 0.15]
+  crv_cp.longitudinalTuning.kiBP = [0.0, 35.0]
+  crv_cp.longitudinalTuning.kiV = [0.06, 0.04]
+  lc_crv = LongControl(crv_cp)
+  lc_crv.params = _DefaultHondaParams()
+
+  id4_cp = make_longcontrol_cp(
+    brand="volkswagen",
+    carFingerprint=VW_CAR.VOLKSWAGEN_ID4_MK1,
+    flags=VolkswagenFlags.MEB.value,
+  )
+  id4_cp.longitudinalTuning.kpBP = [0.0, 35.0]
+  id4_cp.longitudinalTuning.kpV = [0.25, 0.15]
+  id4_cp.longitudinalTuning.kiBP = [0.0, 35.0]
+  id4_cp.longitudinalTuning.kiV = [0.06, 0.04]
+  lc_id4 = LongControl(id4_cp)
+
+  toggles = make_toggles()
+  cs = SimpleNamespace(
+    vEgo=27.0,
+    aEgo=0.0,
+    brakePressed=False,
+    cruiseState=SimpleNamespace(standstill=False),
+  )
+
+  # During 0.35s hydraulic lag (aEgo=0.0, a_target=-1.6), CR-V freezes negative I and caps overshoot to <=0.15 m/s^2
+  for _ in range(10):
+    out_crv = lc_crv.update(True, cs, a_target=-1.6, should_stop=False, accel_limits=(-3.5, 2.0), starpilot_toggles=toggles)
+    out_id4 = lc_id4.update(True, cs, a_target=-1.6, should_stop=False, accel_limits=(-3.5, 2.0), starpilot_toggles=toggles)
+
+  assert lc_crv.pid.i == pytest.approx(0.0)
+  assert out_crv == pytest.approx(-1.75)
+  assert lc_id4.pid.i < 0.0
+  assert out_id4 < -1.80
+
+  # Full emergency feedforward (-3.5 m/s^2) still passes through immediately
+  out_emerg = lc_crv.update(True, cs, a_target=-3.5, should_stop=False, accel_limits=(-3.5, 2.0), starpilot_toggles=toggles)
+  assert out_emerg == pytest.approx(-3.5)

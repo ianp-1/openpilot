@@ -152,6 +152,8 @@ LEAD_DEPART_ACCEL_HOLD_MAX_EGO_SPEED = 2.0
 # rubber-banding neighbour (17.6 s) with margin.
 CLOSE_LEAD_BRAKE_CAP_MAX_TTC = 10.0
 CLOSE_LEAD_BRAKE_CAP_TTC_FULL = 7.0
+CRV_CLOSE_LEAD_BRAKE_CAP_MAX_TTC = 6.5
+CRV_CLOSE_LEAD_BRAKE_CAP_TTC_FULL = 4.5
 
 # The cap used to be a step: nothing below required_decel 0.2, full demand at and above it. That
 # discontinuity is the accel->decel->accel cycling reported as rubber banding -- 000001eb at 5:48
@@ -851,7 +853,10 @@ class LongitudinalPlanner:
     delay_buffer = projected_closing_speed * reaction_t
     available_gap = max(float(lead.dRel) - target_gap - delay_buffer, 0.5)
     projected_ttc = available_gap / max(projected_closing_speed, 0.1)
-    if projected_ttc > CLOSE_LEAD_BRAKE_CAP_MAX_TTC:
+    is_crv = is_honda_crv_5g(self.CP)
+    max_ttc = float(np.interp(v_ego, [12.0, 20.0], [CLOSE_LEAD_BRAKE_CAP_MAX_TTC, CRV_CLOSE_LEAD_BRAKE_CAP_MAX_TTC])) if is_crv else CLOSE_LEAD_BRAKE_CAP_MAX_TTC
+    full_ttc = float(np.interp(v_ego, [12.0, 20.0], [CLOSE_LEAD_BRAKE_CAP_TTC_FULL, CRV_CLOSE_LEAD_BRAKE_CAP_TTC_FULL])) if is_crv else CLOSE_LEAD_BRAKE_CAP_TTC_FULL
+    if projected_ttc > max_ttc:
       return None
     # Lead braking is counted ONCE. To null a closing speed c over a usable gap d while the lead
     # decelerates at b, the ego demand is c^2/(2d) + b. Using the lead-brake-inflated
@@ -860,16 +865,21 @@ class LongitudinalPlanner:
     # smaller one either way -- at that sample aLeadK supplied 85% of the total -- so this makes the
     # cap correct, not gentle. A spurious aLeadK still dominates it; that is an input problem, and
     # deliberately not something this function pretends to solve.
-    required_decel = (closing_speed ** 2) / (2.0 * available_gap) + 0.7 * lead_brake
-    if is_honda_crv_5g(self.CP) and lead_brake > 0.0:
+    lead_brake_weight = 0.7
+    if is_crv and lead_brake > 0.0:
+      headway_s = float(lead.dRel) / max(float(v_ego), 1.0)
+      hi_weight = float(np.interp(headway_s, [0.8, 1.5], [0.7, 0.25]))
+      lead_brake_weight = float(np.interp(v_ego, [12.0, 20.0], [0.7, hi_weight]))
+    required_decel = (closing_speed ** 2) / (2.0 * available_gap) + lead_brake_weight * lead_brake
+    if is_crv and lead_brake > 0.0:
       lead_stop_dist = (lead_speed ** 2) / (2.0 * lead_brake)
       finite_stop_decel = (float(v_ego) ** 2) / (2.0 * (available_gap + lead_stop_dist))
       required_decel = min(required_decel, max((closing_speed ** 2) / (2.0 * available_gap), finite_stop_decel))
 
     decel_ramp = float(np.clip((required_decel - CLOSE_LEAD_BRAKE_CAP_RAMP_MIN) /
                                (CLOSE_LEAD_BRAKE_CAP_RAMP_FULL - CLOSE_LEAD_BRAKE_CAP_RAMP_MIN), 0.0, 1.0))
-    ttc_ramp = float(np.clip((CLOSE_LEAD_BRAKE_CAP_MAX_TTC - projected_ttc) /
-                             (CLOSE_LEAD_BRAKE_CAP_MAX_TTC - CLOSE_LEAD_BRAKE_CAP_TTC_FULL), 0.0, 1.0))
+    ttc_ramp = float(np.clip((max_ttc - projected_ttc) /
+                             max(max_ttc - full_ttc, 0.1), 0.0, 1.0))
     ramp = decel_ramp * ttc_ramp
     if ramp <= 0.0:
       return None
@@ -2860,13 +2870,14 @@ class LongitudinalPlanner:
       close_lead_brake_cap = min(close_lead_caps)
       if not reset_state:
         close_lead_brake_cap = self._slew_engage_post_mpc_cap(close_lead_brake_cap, prev_output_a_target)
-        if is_honda_crv_5g(self.CP) and close_lead_brake_cap > -2.0:
-          close_lead_brake_cap = max(close_lead_brake_cap, prev_output_a_target - 3.5 * self.dt)
+        if is_honda_crv_5g(self.CP) and close_lead_brake_cap > -2.8:
+          slew_rate = 3.0 if close_lead_brake_cap > -1.8 else 5.0
+          close_lead_brake_cap = max(close_lead_brake_cap, prev_output_a_target - slew_rate * self.dt)
       self.a_desired = min(self.a_desired, close_lead_brake_cap)
       output_a_target = min(output_a_target, close_lead_brake_cap)
     elif (
       not reset_state and
-      self.mpc.source == 'cruise' and
+      (self.mpc.source == 'cruise' or is_honda_crv_5g(self.CP)) and
       not output_should_stop and
       not vision_low_speed_stop_active and
       self.a_desired < min(output_a_target - 0.25, -0.35)

@@ -32,6 +32,8 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 BOSCH_BRAKE_FORCE_ON = -0.12
 BOSCH_BRAKE_FORCE_RELEASE = -0.02
+CRV_BOSCH_BRAKE_FORCE_ON = -0.22
+CRV_BOSCH_BRAKE_FORCE_RELEASE = -0.06
 
 
 def get_eps_modified_steering_pressed(
@@ -61,7 +63,9 @@ def get_honda_bosch_gas_lookup(car_fingerprint, v_ego: float, default_bp, defaul
 
 
 def update_honda_bosch_braking(braking: bool, gas_pedal_force: float, stopping: bool, long_active: bool,
-                               accel: float | None = None) -> bool:
+                               accel: float | None = None,
+                               brake_force_on: float = BOSCH_BRAKE_FORCE_ON,
+                               brake_force_release: float = BOSCH_BRAKE_FORCE_RELEASE) -> bool:
   """Select Bosch brake mode from the same road-load-adjusted force used for gas."""
   if not long_active:
     return False
@@ -70,8 +74,8 @@ def update_honda_bosch_braking(braking: bool, gas_pedal_force: float, stopping: 
   if accel is not None and accel > 0.0:
     return False
   if braking:
-    return gas_pedal_force <= BOSCH_BRAKE_FORCE_RELEASE
-  return gas_pedal_force < BOSCH_BRAKE_FORCE_ON
+    return gas_pedal_force <= brake_force_release
+  return gas_pedal_force < brake_force_on
 
 
 def update_honda_bosch_live_learning(
@@ -900,8 +904,11 @@ class CarController(CarControllerBase):
           self.bosch_last_gas = self.gas
 
           stopping = actuators.longControlState == LongCtrlState.stopping
+          is_crv = self.CP.carFingerprint == CAR.HONDA_CRV_5G
           self.bosch_braking = update_honda_bosch_braking(
             self.bosch_braking, gas_pedal_force, stopping, CC.longActive, accel=self.accel,
+            brake_force_on=CRV_BOSCH_BRAKE_FORCE_ON if is_crv else BOSCH_BRAKE_FORCE_ON,
+            brake_force_release=CRV_BOSCH_BRAKE_FORCE_RELEASE if is_crv else BOSCH_BRAKE_FORCE_RELEASE,
           )
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
           can_sends.extend(

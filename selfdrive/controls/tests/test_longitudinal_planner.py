@@ -5058,3 +5058,40 @@ def test_crv_wave5_follow_gap_and_low_speed_braking(monkeypatch):
     tracking_lead=True, optional_far_lead_comfort=True, tracked_lead_catchup_bias_cap=65.0,
   )
   assert len(calls) == 1
+
+
+def test_crv_wave7_highway_close_lead_cap_and_recovery():
+  crv_cp = CarInterface.get_non_essential_params(CAR.HONDA_CRV_5G)
+  id4_cp = VolkswagenCarInterface.get_non_essential_params(VW_CAR.VOLKSWAGEN_ID4_MK1)
+  civic_cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+
+  crv_planner = LongitudinalPlanner(crv_cp, init_v=27.9)
+  id4_planner = LongitudinalPlanner(id4_cp, init_v=27.9)
+  civic_planner = LongitudinalPlanner(civic_cp, init_v=27.9)
+
+  # Real 0000006d--95 highway case (27.9 m/s, dRel=49.2 m, vLead=23.2 m/s, aLead=-1.67):
+  # projected_ttc ~7.7s > CR-V highway 6.5s max_ttc -> CR-V ignores spike while ID.4/Civic stay untouched
+  hwy_spike = make_lead(status=True, d_rel=49.2, v_lead=23.2, a_lead=-1.67, radar=True, model_prob=0.99)
+  assert crv_planner.get_close_lead_brake_cap(hwy_spike, 27.9, -3.5) is None
+  assert id4_planner.get_close_lead_brake_cap(hwy_spike, 27.9, -3.5) is not None
+  assert civic_planner.get_close_lead_brake_cap(hwy_spike, 27.9, -3.5) is not None
+
+  # Genuine urgent highway cut-in (dRel=22.0 m, vLead=16.0 m/s, aLead=-2.0, TTC < 4.5s) keeps strong braking
+  urgent_cutin = make_lead(status=True, d_rel=22.0, v_lead=16.0, a_lead=-2.0, radar=True, model_prob=0.99)
+  urgent_cap = crv_planner.get_close_lead_brake_cap(urgent_cutin, 27.9, -3.5)
+  assert urgent_cap is not None and urgent_cap < -2.0
+
+  # Verify post-cap a_desired recovery when close_lead_caps clears while still tracking a lead
+  toggles = make_toggles("v15")
+  calm_lead = make_lead(status=True, d_rel=45.0, v_lead=26.5, a_lead=0.0, radar=True, model_prob=0.99)
+  sm = make_sm(26.5, desired_accel=0.0, min_accel=-3.5, experimental_mode=False, tracking_lead=True, lead_one=calm_lead)
+  sm["carState"].vCruise = 29.0 * 3.6
+  sm["starpilotPlan"].vCruise = 29.0
+  sm["controlsState"].longControlState = LongCtrlState.pid
+  sm["selfdriveState"].enabled = True
+  crv_planner.a_desired = -2.0
+  crv_planner.output_a_target = -2.0
+  crv_planner.was_reset_state = False
+  before = crv_planner.a_desired
+  crv_planner.update(sm, toggles)
+  assert crv_planner.a_desired > before + 0.10
