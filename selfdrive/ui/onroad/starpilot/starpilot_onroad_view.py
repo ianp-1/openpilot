@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.onroad.starpilot.widgets import (
   SteeringWheelWidget, StoppedTimerWidget, ModelSourceWidget
 )
 from openpilot.selfdrive.ui.onroad.starpilot.stopping_point import render_stopping_point
+from openpilot.selfdrive.ui.onroad.starpilot.lane_awareness_renderer import LaneAwarenessRenderer
 from openpilot.selfdrive.ui.onroad.starpilot.pause_indicators import render_lateral_paused, render_longitudinal_paused
 from openpilot.selfdrive.ui.onroad.starpilot.pulse_glide import get_pulse_glide_border_color, render_pulse_glide
 from openpilot.selfdrive.ui.onroad.starpilot.pip_sidecam import PipSideCamera
@@ -44,6 +45,7 @@ class StarPilotOnroadView(AugmentedRoadView):
     self._font_bold = gui_app.font(FontWeight.BOLD)
     self._font_medium = gui_app.font(FontWeight.MEDIUM)
     self._torque_bar = TorqueBar()
+    self._lane_awareness = LaneAwarenessRenderer(compact=False)
     self._min_fps = 99.9
     self._max_fps = 0.0
     self._avg_fps = 0.0
@@ -190,6 +192,7 @@ class StarPilotOnroadView(AugmentedRoadView):
 
     self._render_torque_bar()
     self._render_bottom_row_widgets()
+    self._lane_awareness.render_hud_overlays(self._content_rect)
 
   def _render_torque_bar(self) -> None:
     """Draw the curved torque-utilization indicator at the bottom of the screen."""
@@ -216,6 +219,8 @@ class StarPilotOnroadView(AugmentedRoadView):
 
       # Render stopping point atop the path
       render_stopping_point(mr, self._font_bold)
+
+    self._lane_awareness.render_road_overlays(rect, mr)
 
     # Keep the CSC glow above the camera/model/path layers, but below the HUD.
     render_behind(rect, self._get_border_width())

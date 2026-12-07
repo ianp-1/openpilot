@@ -21,6 +21,7 @@ from openpilot.selfdrive.ui.mici.onroad.starpilot_status import (
 )
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.onroad.starpilot.pip_sidecam import PipSideCamera
+from openpilot.selfdrive.ui.onroad.starpilot.lane_awareness_renderer import LaneAwarenessRenderer
 from openpilot.selfdrive.ui.onroad.starpilot.pulse_glide import get_pulse_glide_border_color
 from openpilot.selfdrive.ui.onroad.starpilot.starpilot_border import get_traffic_border_colors
 from openpilot.selfdrive.ui.lib.starpilot_visuals import get_border_width
@@ -593,6 +594,7 @@ class AugmentedRoadView(CameraView):
     self._sidebar_widgets = MiciSidebarWidgets(self._confidence_ball)
     self._min_steer_speed_banner = MinSteerSpeedBanner()
     self._standstill_timer = StandstillTimerOverlay()
+    self._lane_awareness = LaneAwarenessRenderer(compact=True)
     self._favorite_slots = self._child(FavoriteSlotsOverlay())
     self._offroad_label = UnifiedLabel("start the car to\nuse openpilot", 54, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, int(255 * 0.9)),
@@ -754,6 +756,7 @@ class AugmentedRoadView(CameraView):
     if draw_road_overlays:
       gui_app.mark_progress("mici.onroad.before_model")
       self._model_renderer.render(self._content_rect)
+      self._lane_awareness.render_road_overlays(self._content_rect, self._model_renderer)
       gui_app.mark_progress("mici.onroad.after_model")
 
     # Fade out bottom of overlays for looks
@@ -786,6 +789,8 @@ class AugmentedRoadView(CameraView):
       rendered_standstill_timer = self._standstill_timer.render(self._content_rect, in_reverse)
     if draw_hud_controls and not rendered_standstill_timer:
       self._min_steer_speed_banner.render(self._content_rect)
+    if draw_hud_controls and alert_to_render is None and not rendered_standstill_timer and not getattr(self._hud_renderer, "_prompt_visible", False):
+      self._lane_awareness.render_hud_overlays(self._content_rect)
 
     # End clipping region
     rl.end_scissor_mode()
