@@ -45,6 +45,13 @@ HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT = 3
 HONDA_BOSCH_A_CHALLENGER_STALE_CYCLES = 2
 HONDA_BOSCH_A_GROSS_DISTANCE_STALE_CYCLES = 3
 HONDA_BOSCH_A_GROSS_DISTANCE_M = 25.0
+HONDA_BOSCH_A_ACQ_MIN_V_EGO = 15.0        # m/s (~33.5 mph): highway acquisition regime
+HONDA_BOSCH_A_ACQ_MIN_DIST_M = 28.0       # m: never delay close-range cut-in lock-on
+HONDA_BOSCH_A_ACQ_VISION_PROB = 0.85      # defer only when vision lead is highly confident
+HONDA_BOSCH_A_ACQ_MAX_VEL_DEFICIT = 5.0   # m/s (~11 mph): cold-start U11 slower than vision
+HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M = 4.5    # m: physical range drop proving real closure
+HONDA_BOSCH_A_ACQ_MATURE_COUNT = 14       # ~1.0 s at 14.35 Hz
+HONDA_BOSCH_A_ACQ_RATE_TOL_MPS = 2.5      # m/s: U11 must not claim >2.5 m/s more closing than range rate
 
 
 def is_bosch_a_radar_car(CP) -> bool:
@@ -105,6 +112,7 @@ class Track:
     # before any of it is wired into control.
     self.range_hist: deque = deque(maxlen=RANGE_VREL_SAMPLES)
     self.vRelRange = float('nan')
+    self.init_d_rel: float | None = None
 
     # deceleration history for the adjacent-lane stopped-vehicle detector
     self.moving_frames = 0
@@ -131,6 +139,8 @@ class Track:
     # computed velocity and accelerations
     # Shadow estimator: real measurements only -- a duplicate payload would forge a zero-dt sample.
     if measurement_update:
+      if self.init_d_rel is None:
+        self.init_d_rel = float(d_rel)
       self.range_hist.append((float(t_now), float(d_rel)))
       if len(self.range_hist) >= RANGE_VREL_SAMPLES:
         ts = np.array([p[0] for p in self.range_hist])
@@ -284,6 +294,30 @@ def honda_bosch_a_low_speed_radar_lead_sane(track: Track, v_ego: float) -> bool:
   return track.cnt >= HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT and track.potential_low_speed_lead(v_ego)
 
 
+def honda_bosch_a_radar_acquisition_sane(track: Track, lead: capnp._DynamicStructReader,
+                                         v_ego: float, preferred_track_id: int = -1) -> bool:
+  """Defer a newly acquired highway Bosch-A track whose cold-start vRel contradicts confident vision
+  until physical range closure and range-derived velocity corroborate it."""
+  if track.identifier == preferred_track_id:
+    return True
+  if v_ego < HONDA_BOSCH_A_ACQ_MIN_V_EGO or track.dRel < HONDA_BOSCH_A_ACQ_MIN_DIST_M:
+    return True
+  if float(lead.prob) < HONDA_BOSCH_A_ACQ_VISION_PROB:
+    return True
+  vel_deficit = float(lead.v[0]) - float(track.vLead)
+  if vel_deficit <= HONDA_BOSCH_A_ACQ_MAX_VEL_DEFICIT:
+    return True
+  range_rate_agrees = (
+    math.isfinite(track.vRelRange) and
+    float(track.vRel) >= float(track.vRelRange) - HONDA_BOSCH_A_ACQ_RATE_TOL_MPS
+  )
+  if not range_rate_agrees:
+    return False
+  init_d = track.dRel if track.init_d_rel is None else track.init_d_rel
+  net_drop = float(init_d) - float(track.dRel)
+  return net_drop >= HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M or track.cnt >= HONDA_BOSCH_A_ACQ_MATURE_COUNT
+
+
 def track_matches_vision(track: Track, lead: capnp._DynamicStructReader, v_ego: float, *,
                          dist_scale: float, dist_floor: float, vel_limit: float,
                          y_std_scale: float, y_floor: float) -> bool:
@@ -378,6 +412,9 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   if len(tracks) > 0 and ready and filtered_lead_prob > lead_detection_probability:
     track = match_vision_to_track(v_ego, lead_msg, model_data, tracks, starpilot_toggles, g90_radar_filter,
                                   preferred_track_id=preferred_track_id)
+    if (track is not None and honda_bosch_a_radar and
+        not honda_bosch_a_radar_acquisition_sane(track, lead_msg, v_ego, preferred_track_id)):
+      track = None
   else:
     track = None
 

@@ -443,3 +443,88 @@ def test_bosch_full_update_clears_stale_preference_then_strictly_reacquires(monk
   assert radar_d.preferred_stale_track_ids[0] == 27
   assert radar_d.preferred_challenger_stale_counts[0] == 0
   assert radar_d.preferred_gross_distance_stale_counts[0] == 0
+
+
+def test_bosch_a_cold_start_seg103_phantom_brake_deferred_until_settled():
+  kp = radard.KalmanParams(radard.HONDA_BOSCH_A_RADAR_TS)
+  track = radard.Track(33, 27.6 - 10.6, kp)
+  lead = SimpleNamespace(
+    prob=1.0, x=[45.5], y=[0.0], v=[27.0], a=[0.0],
+    xStd=[3.0], yStd=[1.0], vStd=[2.0],
+  )
+  model_data = make_model_data()
+  plan = make_plan()
+  toggles = make_toggles()
+
+  # Replay Seg --103 tid=33 cold-start U11 velocity spike (-10.6..-4.6 m/s while dRel barely moves)
+  # followed by settled -1.1 m/s: guard defers lock-on during spike and acquires once settled.
+  samples = [
+    (0.00, 27.6, 27.2, 41.9, -10.6, False),
+    (0.07, 27.5, 27.1, 41.2, -10.3, False),
+    (0.14, 27.4, 27.0, 40.5,  -9.9, False),
+    (0.21, 27.2, 27.0, 39.9,  -8.5, False),
+    (0.28, 27.0, 27.0, 39.5,  -6.5, False),
+    (0.35, 26.7, 27.0, 39.2,  -5.8, False),
+    (0.42, 26.5, 26.9, 39.0,  -5.2, False),
+    (0.49, 26.2, 26.8, 38.9,  -4.6, False),
+    (0.56, 25.8, 26.6, 39.7,  -2.5, True),
+    (0.63, 25.5, 26.4, 40.6,  -1.1, True),
+  ]
+  pref_id = -1
+  for t_now, v_ego, mv_v, d_rel, v_rel, expect_radar in samples:
+    lead.v = [mv_v]
+    track.update(d_rel, 0.47, v_rel, v_ego + v_rel, True, True, t_now=t_now)
+    lead_dict = radard.get_lead(
+      v_ego, True, {33: track}, lead, v_ego, model_data, False, plan, toggles,
+      preferred_track_id=pref_id, honda_bosch_a_radar=True,
+    )
+    assert lead_dict["status"] is True
+    assert bool(lead_dict["radar"]) is expect_radar, f"t={t_now} d={d_rel} vRel={v_rel} vr={track.vRelRange}"
+    pref_id = int(lead_dict.get("radarTrackId", -1)) if lead_dict["radar"] else -1
+
+
+def test_bosch_a_real_stopped_car_locks_on_when_range_rate_corroborates():
+  kp = radard.KalmanParams(radard.HONDA_BOSCH_A_RADAR_TS)
+  v_ego = 27.0
+  # Stationary car at d=60m, Bosch-A reports -13.5 m/s rail vRel while dRel closes at -27 m/s.
+  track = radard.Track(12, v_ego - 13.5, kp)
+  lead = SimpleNamespace(
+    prob=0.95, x=[60.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0],
+    xStd=[5.0], yStd=[1.0], vStd=[3.0],
+  )
+  model_data = make_model_data()
+  plan = make_plan()
+  toggles = make_toggles()
+
+  locked_step = None
+  for step in range(8):
+    t_now = step * 0.07
+    d_rel = 60.0 - 27.0 * t_now
+    lead.x = [d_rel + radard.RADAR_TO_CAMERA]
+    track.update(d_rel, 0.0, -13.5, v_ego - 13.5, True, True, t_now=t_now)
+    lead_dict = radard.get_lead(
+      v_ego, True, {12: track}, lead, v_ego, model_data, False, plan, toggles,
+      preferred_track_id=-1, honda_bosch_a_radar=True,
+    )
+    if lead_dict["radar"]:
+      locked_step = step
+      break
+  assert locked_step is not None and locked_step <= 5
+
+
+def test_bosch_a_close_cutin_and_non_bosch_a_unaffected():
+  kp = radard.KalmanParams(radard.HONDA_BOSCH_A_RADAR_TS)
+  v_ego = 27.0
+  # Close-range (< 28m) locks immediately even with low cold-start vRel.
+  close_track = radard.Track(5, v_ego - 10.0, kp)
+  close_track.update(20.0, 0.0, -10.0, v_ego - 10.0, True, True, t_now=0.0)
+  close_lead = SimpleNamespace(prob=1.0, x=[20.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0], xStd=[2.0], yStd=[0.5], vStd=[2.0])
+  res_close = radard.get_lead(v_ego, True, {5: close_track}, close_lead, v_ego, make_model_data(), False, make_plan(), make_toggles(), honda_bosch_a_radar=True)
+  assert res_close["radar"] is True
+
+  # Non-Bosch-A (e.g. VW ID.4 MEB) is 100% untouched at >28m.
+  far_track = radard.Track(6, v_ego - 10.6, kp)
+  far_track.update(42.0, 0.0, -10.6, v_ego - 10.6, True, True, t_now=0.0)
+  far_lead = SimpleNamespace(prob=1.0, x=[42.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0], xStd=[2.0], yStd=[0.5], vStd=[2.0])
+  res_meb = radard.get_lead(v_ego, True, {6: far_track}, far_lead, v_ego, make_model_data(), False, make_plan(), make_toggles(), honda_bosch_a_radar=False)
+  assert res_meb["radar"] is True
