@@ -52,6 +52,10 @@ HONDA_BOSCH_A_ACQ_MAX_VEL_DEFICIT = 5.0   # m/s (~11 mph): cold-start U11 slower
 HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M = 4.5    # m: physical range drop proving real closure
 HONDA_BOSCH_A_ACQ_MATURE_COUNT = 14       # ~1.0 s at 14.35 Hz
 HONDA_BOSCH_A_ACQ_RATE_TOL_MPS = 2.5      # m/s: U11 must not claim >2.5 m/s more closing than range rate
+HONDA_BOSCH_A_COAST_ACCEL_DECAY = 0.70    # per fresh coast sweep (~0.20 s tau at 14.35 Hz)
+HONDA_BOSCH_A_COAST_MIN_SWEEPS = 4        # ~0.28 s sustained m=0 coast before deferring
+HONDA_BOSCH_A_COAST_MIN_CLOSING_MPS = 2.0 # only defer coast tracks claiming >=2 m/s closing
+HONDA_BOSCH_A_COAST_RATE_TOL_MPS = 3.0    # defer when frozen vRel claims >3 m/s more closing than vRelRange
 
 
 def is_bosch_a_radar_car(CP) -> bool:
@@ -113,6 +117,7 @@ class Track:
     self.range_hist: deque = deque(maxlen=RANGE_VREL_SAMPLES)
     self.vRelRange = float('nan')
     self.init_d_rel: float | None = None
+    self.coast_sweeps = 0
 
     # deceleration history for the adjacent-lane stopped-vehicle detector
     self.moving_frames = 0
@@ -120,7 +125,7 @@ class Track:
     self.seen_moving = False
 
   def update(self, d_rel: float, y_rel: float, v_rel: float, v_lead: float, measured: bool,
-             measurement_update: bool | None = None, t_now: float = 0.0):
+             measurement_update: bool | None = None, t_now: float = 0.0, coast_update: bool = False):
     # relative values, copy
     self.dRel = d_rel   # LONG_DIST
     self.yRel = y_rel   # -LAT_DIST
@@ -137,8 +142,8 @@ class Track:
       measurement_update = True
 
     # computed velocity and accelerations
-    # Shadow estimator: real measurements only -- a duplicate payload would forge a zero-dt sample.
-    if measurement_update:
+    # Shadow estimator: fresh radar sweeps only -- duplicate 20 Hz payloads would forge zero-dt samples.
+    if measurement_update or coast_update:
       if self.init_d_rel is None:
         self.init_d_rel = float(d_rel)
       self.range_hist.append((float(t_now), float(d_rel)))
@@ -155,8 +160,13 @@ class Track:
             self.range_hist.clear()
             self.range_hist.append((float(t_now), float(d_rel)))
 
-    if measurement_update and self.cnt > 0:
-      self.kf.update(self.vLead)
+    if measurement_update:
+      self.coast_sweeps = 0
+      if self.cnt > 0:
+        self.kf.update(self.vLead)
+    elif coast_update:
+      self.coast_sweeps += 1
+      self.kf.set_x([[self.kf.x[SPEED][0]], [self.kf.x[ACCEL][0] * HONDA_BOSCH_A_COAST_ACCEL_DECAY]])
 
     self.vLeadK = float(self.kf.x[SPEED][0])
     self.aLeadK = float(self.kf.x[ACCEL][0])
@@ -318,6 +328,20 @@ def honda_bosch_a_radar_acquisition_sane(track: Track, lead: capnp._DynamicStruc
   return net_drop >= HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M or track.cnt >= HONDA_BOSCH_A_ACQ_MATURE_COUNT
 
 
+def honda_bosch_a_radar_coast_sane(track: Track, v_ego: float) -> bool:
+  """Defer a highway Bosch-A track stuck in sustained velocity coasting when its frozen
+  closing vRel contradicts physical range rate (e.g. range opening while claiming closing)."""
+  if track.coast_sweeps < HONDA_BOSCH_A_COAST_MIN_SWEEPS:
+    return True
+  if v_ego < HONDA_BOSCH_A_ACQ_MIN_V_EGO or track.dRel < HONDA_BOSCH_A_ACQ_MIN_DIST_M:
+    return True
+  if float(track.vRel) > -HONDA_BOSCH_A_COAST_MIN_CLOSING_MPS:
+    return True
+  if not math.isfinite(track.vRelRange):
+    return True
+  return float(track.vRel) >= float(track.vRelRange) - HONDA_BOSCH_A_COAST_RATE_TOL_MPS
+
+
 def track_matches_vision(track: Track, lead: capnp._DynamicStructReader, v_ego: float, *,
                          dist_scale: float, dist_floor: float, vel_limit: float,
                          y_std_scale: float, y_floor: float) -> bool:
@@ -413,7 +437,8 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
     track = match_vision_to_track(v_ego, lead_msg, model_data, tracks, starpilot_toggles, g90_radar_filter,
                                   preferred_track_id=preferred_track_id)
     if (track is not None and honda_bosch_a_radar and
-        not honda_bosch_a_radar_acquisition_sane(track, lead_msg, v_ego, preferred_track_id)):
+        (not honda_bosch_a_radar_acquisition_sane(track, lead_msg, v_ego, preferred_track_id) or
+         not honda_bosch_a_radar_coast_sane(track, v_ego))):
       track = None
   else:
     track = None
@@ -647,7 +672,9 @@ class RadarD:
       # Non-Bosch sources retain the historical per-model-cycle update semantics. Only Civic Bosch
       # suppresses duplicate measurement updates when liveTracks has not advanced.
       measurement_update = True if not self.honda_bosch_a_radar else measured
-      self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead, measured, measurement_update, t_now=sm.logMonoTime['liveTracks'] * 1e-9)
+      coast_update = bool(self.honda_bosch_a_radar and radar_fresh and not rpt[3])
+      self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead, measured, measurement_update,
+                              t_now=sm.logMonoTime['liveTracks'] * 1e-9, coast_update=coast_update)
 
     # *** publish radarState ***
     self.radar_state_valid = sm.all_checks()

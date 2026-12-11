@@ -105,3 +105,37 @@ def test_pcm_engagement_grace():
   out = [pe2.declined(True, False) for _ in range(PCM_ENGAGE_GRACE_FRAMES + 3)]
   assert out == [False] * PCM_ENGAGE_GRACE_FRAMES + [True] * 3
   assert not pe2.declined(False, False)
+
+
+def test_radar_floor_shadow_crash_check_does_not_corrupt_filter_or_double_tick_duplicate_lead():
+  mpc = m.LongitudinalMpc()
+  mpc.enable_radar_lead_floor = True
+  mpc.current_filter_time = m.LEAD_FILTER_TIME_HIGH
+  mpc.lead_a_filter = m.FirstOrderFilter(0.0, m.LEAD_FILTER_TIME_HIGH, m.DT_MDL)
+  mpc.lead_v_filter = m.FirstOrderFilter(30.0, m.LEAD_FILTER_TIME_HIGH, m.DT_MDL)
+  mpc.set_cur_state(30.5, 0.0)
+
+  lead_rad = SimpleNamespace(status=True, radar=True, radarTrackId=16, dRel=93.5, vRel=-5.5, vLead=25.0, aLeadK=-5.0, aLeadTau=0.1, modelProb=0.75, yRel=0.2)
+  rs = SimpleNamespace(leadOne=lead_rad, leadTwo=lead_rad)
+  x = np.zeros(m.N + 1)
+  v = np.full(m.N + 1, 30.5)
+  a = np.zeros(m.N + 1)
+  j = np.zeros(m.N + 1)
+
+  n_young = int(round(m.RADAR_LEAD_FLOOR_S / m.DT_MDL))
+  for _ in range(n_young):
+    mpc.update(rs, 31.0, x.copy(), v.copy(), a.copy(), j.copy(), 1.0, 1.45)
+    assert mpc.lead_a_filter.x >= m.RADAR_LEAD_FLOOR - 1e-6
+
+  # Transition from radar lead to calm vision lead: filter must release immediately instead of lagging at -1.0/-3.0
+  lead_vis = SimpleNamespace(status=True, radar=False, radarTrackId=-1, dRel=108.0, vRel=-4.0, vLead=26.5, aLeadK=0.0, aLeadTau=0.3, modelProb=0.60, yRel=0.3)
+  mpc.update(SimpleNamespace(leadOne=lead_vis, leadTwo=lead_vis), 31.0, x.copy(), v.copy(), a.copy(), j.copy(), 1.0, 1.45)
+  assert mpc.lead_a_filter.x >= -0.05
+
+  # Non-CR-V (enable_radar_lead_floor=False, e.g. MEB) keeps baseline unfloored behavior
+  mpc_meb = m.LongitudinalMpc()
+  mpc_meb.enable_radar_lead_floor = False
+  mpc_meb.set_cur_state(30.5, 0.0)
+  for _ in range(3):
+    mpc_meb.update(rs, 31.0, x.copy(), v.copy(), a.copy(), j.copy(), 1.0, 1.45)
+  assert mpc_meb.lead_a_filter.x < m.RADAR_LEAD_FLOOR

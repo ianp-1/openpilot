@@ -466,6 +466,8 @@ class LongitudinalMpc:
     self._radar_floor_on = True
     self._radar_floored = False
     self._radar_decel: dict[int, list[float | None]] = {}
+    self._radar_decel_frame: dict[int, tuple[float, bool]] | None = None
+    self._prev_lead0_radar = False
     self.reset()
 
   def reset(self):
@@ -492,6 +494,8 @@ class LongitudinalMpc:
     self.crash_cnt = 0.0
     self.solution_status = 0
     self._radar_floored = False
+    self._radar_decel_frame = None
+    self._prev_lead0_radar = False
     if hasattr(self, "_radar_decel"):
       self._radar_decel.clear()
     # timers
@@ -653,6 +657,12 @@ class LongitudinalMpc:
     tid = int(getattr(lead, "radarTrackId", -1))
     if tid < 0:
       return a
+    frame_cache = self.__dict__.get("_radar_decel_frame")
+    if frame_cache is not None and tid in frame_cache:
+      cached_a, cached_floored = frame_cache[tid]
+      if cached_floored:
+        self._radar_floored = True
+      return cached_a
     decel_map = self.__dict__.setdefault("_radar_decel", {})
     if tid not in decel_map and len(decel_map) >= 64:
       decel_map.pop(next(iter(decel_map)))
@@ -660,16 +670,23 @@ class LongitudinalMpc:
     st[1] = st[1] + DT_MDL if a > RADAR_LEAD_DECEL_FROM else 0.0
     if st[0] is not None and st[1] >= RADAR_LEAD_CALM_S - 1e-9:
       st[0] = None
+    res = a
+    was_floored = False
     if st[0] is None:
       if a > RADAR_LEAD_DECEL_FROM:
-        return a
+        if frame_cache is not None:
+          frame_cache[tid] = (res, was_floored)
+        return res
       st[0] = 0.0
     else:
       st[0] += DT_MDL
     if st[0] < RADAR_LEAD_FLOOR_S and a < RADAR_LEAD_FLOOR:
       self._radar_floored = True
-      return RADAR_LEAD_FLOOR
-    return a
+      res = RADAR_LEAD_FLOOR
+      was_floored = True
+    if frame_cache is not None:
+      frame_cache[tid] = (res, was_floored)
+    return res
 
   def process_lead(self, lead, tracking_lead=True, t_follow=None, *, lead_index=0,
                    smooth_duplicate_vision=False, model_lead=None):
@@ -726,6 +743,17 @@ class LongitudinalMpc:
       a_lead = a_filter.update(a_lead)
       v_lead = v_filter.update(v_lead)
     else:
+      if self.enable_radar_lead_floor and self._radar_floor_on and lead_index == 0:
+        cur_radar = bool(lead_active and getattr(lead, "radar", False))
+        if self._prev_lead0_radar and not cur_radar:
+          if a_lead > self.lead_a_filter.x:
+            self.lead_a_filter.x = a_lead
+          if lead_active and v_lead > self.lead_v_filter.x:
+            self.lead_v_filter.x = v_lead
+        elif lead_active and self.lead_a_filter.x < -0.5 and a_lead >= -0.25 and a_lead > self.lead_a_filter.x:
+          alpha = self.dt / (0.25 + self.dt)
+          self.lead_a_filter.x += alpha * (a_lead - self.lead_a_filter.x)
+        self._prev_lead0_radar = cur_radar
       # Preserve the historical planner path outside the qualified comfort scene.
       self.lead_a_filter.update(a_lead)
       self.lead_v_filter.update(v_lead)
@@ -980,22 +1008,48 @@ class LongitudinalMpc:
     self.status = tracking_lead and (lead_one.status or lead_two.status)
     model_leads = getattr(modelV2, "leadsV3", ()) if modelV2 is not None else ()
     self._radar_floored = False
-    lead_xv_0 = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
-                                  smooth_duplicate_vision=smooth_duplicate_vision,
-                                  model_lead=model_leads[0] if len(model_leads) > 0 else None)
-    lead_xv_crash = lead_xv_0
-    floored = self._radar_floored
-    if floored:
-      self._radar_floor_on = False
-      try:
-        lead_xv_crash = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
-                                          smooth_duplicate_vision=smooth_duplicate_vision,
-                                          model_lead=model_leads[0] if len(model_leads) > 0 else None)
-      finally:
-        self._radar_floor_on = True
-    lead_xv_1 = self.process_lead(lead_two, tracking_lead, t_follow=t_follow, lead_index=1,
-                                  smooth_duplicate_vision=smooth_duplicate_vision,
-                                  model_lead=model_leads[1] if len(model_leads) > 1 else None)
+    self._radar_decel_frame = {}
+    try:
+      lead_xv_0 = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
+                                    smooth_duplicate_vision=smooth_duplicate_vision,
+                                    model_lead=model_leads[0] if len(model_leads) > 0 else None)
+      lead_xv_crash = lead_xv_0
+      floored = self._radar_floored
+      if floored:
+        self._radar_floor_on = False
+        filter_snapshot = (
+          self.lead_a_filter.x,
+          self.lead_a_filter.initialized,
+          self.lead_v_filter.x,
+          self.lead_v_filter.initialized,
+          self.duplicate_lead_x_filters[0].x,
+          self.duplicate_lead_x_filters[0].initialized,
+          self.duplicate_lead_a_filters[0].x,
+          self.duplicate_lead_a_filters[0].initialized,
+          self.duplicate_lead_v_filters[0].x,
+          self.duplicate_lead_v_filters[0].initialized,
+        )
+        try:
+          lead_xv_crash = self.process_lead(lead_one, tracking_lead, t_follow=t_follow, lead_index=0,
+                                            smooth_duplicate_vision=smooth_duplicate_vision,
+                                            model_lead=model_leads[0] if len(model_leads) > 0 else None)
+        finally:
+          (self.lead_a_filter.x,
+           self.lead_a_filter.initialized,
+           self.lead_v_filter.x,
+           self.lead_v_filter.initialized,
+           self.duplicate_lead_x_filters[0].x,
+           self.duplicate_lead_x_filters[0].initialized,
+           self.duplicate_lead_a_filters[0].x,
+           self.duplicate_lead_a_filters[0].initialized,
+           self.duplicate_lead_v_filters[0].x,
+           self.duplicate_lead_v_filters[0].initialized) = filter_snapshot
+          self._radar_floor_on = True
+      lead_xv_1 = self.process_lead(lead_two, tracking_lead, t_follow=t_follow, lead_index=1,
+                                    smooth_duplicate_vision=smooth_duplicate_vision,
+                                    model_lead=model_leads[1] if len(model_leads) > 1 else None)
+    finally:
+      self._radar_decel_frame = None
     # Published for offline analysis of the trajectories the MPC actually solved against.
     self.lead_xv_0 = lead_xv_0
     self.lead_xv_1 = lead_xv_1

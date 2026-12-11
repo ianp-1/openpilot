@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -527,4 +528,93 @@ def test_bosch_a_close_cutin_and_non_bosch_a_unaffected():
   far_track.update(42.0, 0.0, -10.6, v_ego - 10.6, True, True, t_now=0.0)
   far_lead = SimpleNamespace(prob=1.0, x=[42.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0], xStd=[2.0], yStd=[0.5], vStd=[2.0])
   res_meb = radard.get_lead(v_ego, True, {6: far_track}, far_lead, v_ego, make_model_data(), False, make_plan(), make_toggles(), honda_bosch_a_radar=False)
+  assert res_meb["radar"] is True
+
+
+def test_bosch_a_coast_decays_accel_and_defers_contradicted_opening_range():
+  kp = radard.KalmanParams(radard.HONDA_BOSCH_A_RADAR_TS)
+  v_ego = 30.8  # ~69 mph (Seg 25 tid=16 pattern)
+  track = radard.Track(16, v_ego + 2.0, kp)
+  t_now = 0.0
+  # Seed measured deceleration sweeps so KF reaches strong negative aLeadK (~ -3.85 m/s^2)
+  for step, (d_rel, v_rel) in enumerate([
+    (106.7, 2.0), (106.5, 0.5), (106.3, -1.7), (106.0, -1.7), (105.4, -2.4),
+    (104.8, -2.9), (103.9, -3.5), (101.4, -4.1), (99.1, -4.7), (96.9, -5.2),
+    (94.8, -5.7), (93.0, -6.0), (93.1, -5.8), (93.2, -5.6), (93.2, -5.53),
+  ]):
+    t_now = step * 0.07
+    track.update(d_rel, 0.25, v_rel, v_ego + v_rel, True, True, t_now=t_now)
+  pre_coast_a = track.aLeadK
+  assert pre_coast_a < -2.0
+
+  lead = SimpleNamespace(
+    prob=0.80, x=[111.5 + radard.RADAR_TO_CAMERA], y=[-0.2], v=[30.6], a=[0.0],
+    xStd=[15.0], yStd=[1.0], vStd=[5.0],
+  )
+  model_data = make_model_data()
+  plan = make_plan()
+  toggles = make_toggles()
+
+  # Simulate m=0 coast sweeps while dRel actually opens (93.2 -> 94.4 m, vRelRange > 0)
+  deferred = False
+  for c in range(1, 7):
+    t_now += 0.07
+    d_rel = 93.2 + 0.2 * c
+    track.update(d_rel, 0.35, -5.53, v_ego - 5.53, False, measurement_update=False, t_now=t_now, coast_update=True)
+    if c == 4:
+      assert abs(track.aLeadK) < 1.5 and abs(track.aLeadK) < 0.3 * abs(pre_coast_a)
+    lead_dict = radard.get_lead(
+      v_ego, True, {16: track}, lead, v_ego, model_data, False, plan, toggles,
+      preferred_track_id=16, honda_bosch_a_radar=True,
+    )
+    if not lead_dict["radar"]:
+      deferred = True
+      break
+  assert deferred
+  assert track.vRelRange > 0.0 and math.isfinite(track.vRelRange)
+
+
+def test_bosch_a_coast_keeps_real_closing_stopped_car_and_non_bosch_a():
+  kp = radard.KalmanParams(radard.HONDA_BOSCH_A_RADAR_TS)
+  v_ego = 27.0
+  # Real stopped car coasting at -13.5 m/s rail while physical range closes at -19.4 m/s
+  track = radard.Track(21, v_ego - 13.5, kp)
+  for step in range(6):
+    t_now = step * 0.07
+    d_rel = 76.0 - 19.4 * t_now
+    measured = step < 2
+    track.update(d_rel, 0.0, -13.5, v_ego - 13.5, measured, measurement_update=measured,
+                 t_now=t_now, coast_update=(not measured))
+  lead = SimpleNamespace(
+    prob=0.95, x=[75.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[15.0], a=[-1.0],
+    xStd=[10.0], yStd=[1.0], vStd=[8.0],
+  )
+  res = radard.get_lead(v_ego, True, {21: track}, lead, v_ego, make_model_data(), False, make_plan(), make_toggles(),
+                        preferred_track_id=21, honda_bosch_a_radar=True)
+  assert res["radar"] is True
+
+  # Close (< 28 m) track stays locked during coast
+  close_track = radard.Track(22, v_ego - 5.0, kp)
+  for step in range(6):
+    t_now = step * 0.07
+    measured = step < 2
+    close_track.update(20.0 + 0.1 * step, 0.0, -5.0, v_ego - 5.0, measured, measurement_update=measured,
+                       t_now=t_now, coast_update=(not measured))
+  close_lead = SimpleNamespace(prob=0.9, x=[20.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0],
+                               xStd=[3.0], yStd=[1.0], vStd=[4.0])
+  res_close = radard.get_lead(v_ego, True, {22: close_track}, close_lead, v_ego, make_model_data(), False, make_plan(), make_toggles(),
+                              preferred_track_id=22, honda_bosch_a_radar=True)
+  assert res_close["radar"] is True
+
+  # Non-Bosch-A (e.g. VW ID.4 MEB) is unaffected even with coast_sweeps >= 4
+  meb_track = radard.Track(23, v_ego - 5.5, kp)
+  for step in range(6):
+    t_now = step * 0.07
+    measured = step < 2
+    meb_track.update(90.0 + 0.2 * step, 0.0, -5.5, v_ego - 5.5, measured, measurement_update=measured,
+                     t_now=t_now, coast_update=(not measured))
+  meb_lead = SimpleNamespace(prob=0.8, x=[90.0 + radard.RADAR_TO_CAMERA], y=[0.0], v=[27.0], a=[0.0],
+                             xStd=[10.0], yStd=[1.0], vStd=[4.0])
+  res_meb = radard.get_lead(v_ego, True, {23: meb_track}, meb_lead, v_ego, make_model_data(), False, make_plan(), make_toggles(),
+                            preferred_track_id=23, honda_bosch_a_radar=False)
   assert res_meb["radar"] is True
