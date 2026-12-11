@@ -5,6 +5,7 @@ import math
 import time
 import pyray as rl
 
+from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.onroad.starpilot.lane_traffic_awareness import (
   AwarenessInput,
   AwarenessSnapshot,
@@ -50,25 +51,41 @@ class LaneAwarenessRenderer:
       merge_warning=MergeWarning(),
     )
     self._last_update_mono = -1.0
+    self._last_error_log = -1.0
     self._projected_sides: set[str] = set()
     self._font_bold = gui_app.font(FontWeight.BOLD)
     self._font_semi = gui_app.font(FontWeight.SEMI_BOLD)
 
+  def _log_error(self, context: str, exc: Exception) -> None:
+    now = time.monotonic()
+    if self._last_error_log < 0.0 or (now - self._last_error_log) >= 10.0:
+      self._last_error_log = now
+      cloudlog.exception(f"lane_awareness_renderer.{context} failed: {exc}")
+
   def _refresh(self) -> AwarenessSnapshot:
     now = time.monotonic()
     if self._last_update_mono < 0.0 or (now - self._last_update_mono) >= self.UPDATE_INTERVAL_S:
-      inp: AwarenessInput = extract_inputs_from_sm(
-        ui_state.sm,
-        started_frame=getattr(ui_state, "started_frame", 0),
-        params_memory=getattr(ui_state, "params_memory", None),
-        now=now,
-      )
-      self._snapshot = self._estimator.update(inp)
+      try:
+        inp: AwarenessInput = extract_inputs_from_sm(
+          ui_state.sm,
+          started_frame=getattr(ui_state, "started_frame", 0),
+          params_memory=getattr(ui_state, "params_memory", None),
+          now=now,
+        )
+        self._snapshot = self._estimator.update(inp)
+      except Exception as exc:
+        self._log_error("_refresh", exc)
       self._last_update_mono = now
     return self._snapshot
 
   def render_road_overlays(self, rect: rl.Rectangle, model_renderer) -> None:
     """Render merge-side glow bar and projected cut-in % badges on side vehicles."""
+    try:
+      self._render_road_overlays_inner(rect, model_renderer)
+    except Exception as exc:
+      self._log_error("render_road_overlays", exc)
+
+  def _render_road_overlays_inner(self, rect: rl.Rectangle, model_renderer) -> None:
     snap = self._refresh()
     self._projected_sides.clear()
 
@@ -95,7 +112,13 @@ class LaneAwarenessRenderer:
       return
     path_points = getattr(getattr(model_renderer, "_path", None), "raw_points", None)
     clip_region = getattr(model_renderer, "_clip_region", None)
-    if path_points is None or getattr(path_points, "size", 0) == 0 or clip_region is None:
+    if (
+      path_points is None
+      or getattr(path_points, "ndim", 0) != 2
+      or path_points.shape[0] <= 0
+      or path_points.shape[1] < 3
+      or clip_region is None
+    ):
       return
 
     path_x = path_points[:, 0]
@@ -115,7 +138,7 @@ class LaneAwarenessRenderer:
       idx = model_renderer._get_path_length_idx(path_x, veh.d_rel)
       z = float(path_points[idx, 2]) if idx < len(path_points) else 0.0
       pt = model_renderer._map_to_screen(veh.d_rel, -veh.y_rel, z + offset_z)
-      if pt is None or not _point_in_rect(pt[0], pt[1], rect):
+      if pt is None or not (math.isfinite(pt[0]) and math.isfinite(pt[1])) or not _point_in_rect(pt[0], pt[1], rect):
         continue
 
       self._projected_sides.add(veh.side)
@@ -149,19 +172,22 @@ class LaneAwarenessRenderer:
 
   def render_hud_overlays(self, rect: rl.Rectangle) -> None:
     """Render top lane indicator pill, merge warning banner, and side-edge probability pills."""
-    snap = self._refresh()
-    lane_bottom = rect.y + (8.0 if self._compact else 22.0)
+    try:
+      snap = self._refresh()
+      lane_bottom = rect.y + (8.0 if self._compact else 22.0)
 
-    # 1. Top-center Current Lane Pill
-    if snap.lane.valid:
-      lane_bottom = self._draw_lane_pill(rect, snap.lane, snap.merge_warning)
+      # 1. Top-center Current Lane Pill
+      if snap.lane.valid:
+        lane_bottom = self._draw_lane_pill(rect, snap.lane, snap.merge_warning)
 
-    # 2. Merge Warning Banner right beneath the lane pill
-    if snap.merge_warning.active:
-      self._draw_merge_banner(rect, snap.merge_warning, lane_bottom + (5.0 if self._compact else 10.0))
+      # 2. Merge Warning Banner right beneath the lane pill
+      if snap.merge_warning.active:
+        self._draw_merge_banner(rect, snap.merge_warning, lane_bottom + (5.0 if self._compact else 10.0))
 
-    # 3. Side-edge cut-in probability pills (when present >= 25%, BSM, or projected off-screen)
-    self._draw_side_edge_pills(rect, snap)
+      # 3. Side-edge cut-in probability pills (when present >= 25%, BSM, or projected off-screen)
+      self._draw_side_edge_pills(rect, snap)
+    except Exception as exc:
+      self._log_error("render_hud_overlays", exc)
 
   def _draw_lane_pill(self, rect: rl.Rectangle, lane: LaneState, mw: MergeWarning) -> float:
     total = max(1, min(8, lane.total_lanes))

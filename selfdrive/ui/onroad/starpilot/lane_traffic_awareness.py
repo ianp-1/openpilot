@@ -216,11 +216,21 @@ def _is_lane_change_active(meta: Any) -> bool:
   return name not in ("", "none", "off", "0") and ("start" in name or "chang" in name or "finish" in name)
 
 
+def _iter_seq(seq: Any, limit: int | None = None):
+  """Iterate a Python sequence, numpy array, or pycapnp _DynamicListReader without slicing or bool()."""
+  if seq is None:
+    return ()
+  n = len(seq)
+  if limit is not None:
+    n = min(n, limit)
+  return (seq[i] for i in range(n))
+
+
 def _xy_tuple(line: Any) -> tuple[tuple[float, ...], tuple[float, ...]]:
   if line is None:
     return (), ()
-  xs = tuple(_finite(v) for v in (getattr(line, "x", None) or ()))
-  ys = tuple(_finite(v) for v in (getattr(line, "y", None) or ()))
+  xs = tuple(_finite(v) for v in _iter_seq(getattr(line, "x", None)))
+  ys = tuple(_finite(v) for v in _iter_seq(getattr(line, "y", None)))
   n = min(len(xs), len(ys))
   return xs[:n], ys[:n]
 
@@ -259,28 +269,28 @@ def extract_inputs_from_sm(
 
       ll_x: list[tuple[float, ...]] = []
       ll_y: list[tuple[float, ...]] = []
-      for line in (getattr(model, "laneLines", None) or ())[:4]:
+      for line in _iter_seq(getattr(model, "laneLines", None), 4):
         x_t, y_t = _xy_tuple(line)
         ll_x.append(x_t)
         ll_y.append(y_t)
       inp.lane_lines_x = tuple(ll_x)
       inp.lane_lines_y = tuple(ll_y)
 
-      raw_probs = [_clamp(_finite(p, 0.0), 0.0, 1.0) for p in (getattr(model, "laneLineProbs", None) or ())]
+      raw_probs = [_clamp(_finite(p, 0.0), 0.0, 1.0) for p in _iter_seq(getattr(model, "laneLineProbs", None), 4)]
       while len(raw_probs) < 4:
         raw_probs.append(0.0)
       inp.lane_line_probs = tuple(raw_probs[:4])
 
       re_x: list[tuple[float, ...]] = []
       re_y: list[tuple[float, ...]] = []
-      for edge in (getattr(model, "roadEdges", None) or ())[:2]:
+      for edge in _iter_seq(getattr(model, "roadEdges", None), 2):
         x_t, y_t = _xy_tuple(edge)
         re_x.append(x_t)
         re_y.append(y_t)
       inp.road_edges_x = tuple(re_x)
       inp.road_edges_y = tuple(re_y)
 
-      raw_stds = [max(0.0, _finite(s, 1.0)) for s in (getattr(model, "roadEdgeStds", None) or ())]
+      raw_stds = [max(0.0, _finite(s, 1.0)) for s in _iter_seq(getattr(model, "roadEdgeStds", None), 2)]
       while len(raw_stds) < 2:
         raw_stds.append(1.0)
       inp.road_edge_stds = tuple(raw_stds[:2])
@@ -326,7 +336,7 @@ def extract_inputs_from_sm(
     points = getattr(lt, "points", None) if lt is not None else None
     if points is not None:
       tracks: list[RadarPointInput] = []
-      for idx, pt in enumerate(points):
+      for idx, pt in enumerate(_iter_seq(points)):
         tid = int(_finite(getattr(pt, "trackId", idx), float(idx)))
         tracks.append(RadarPointInput(
           track_id=tid,

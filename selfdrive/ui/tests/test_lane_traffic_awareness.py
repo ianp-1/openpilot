@@ -379,6 +379,79 @@ class TestLaneTrafficAwareness(unittest.TestCase):
     self.assertEqual((snap.lane.current_lane, snap.lane.total_lanes), (2, 2))
     self.assertEqual(len(snap.side_vehicles), 2)
 
+  def test_20_extract_inputs_strict_capnp_list_no_slice_or_bool(self):
+    class _StrictCapnpList:
+      def __init__(self, items):
+        self._items = list(items)
+
+      def __len__(self):
+        return len(self._items)
+
+      def __getitem__(self, key):
+        if isinstance(key, slice):
+          raise TypeError("pycapnp _DynamicListReader does not support slicing")
+        return self._items[key]
+
+      def __bool__(self):
+        raise TypeError("truth value of _StrictCapnpList is ambiguous")
+
+      def __iter__(self):
+        return iter(self._items)
+
+    xs = _StrictCapnpList([0.0, 12.0, 38.0])
+    fake_model = SimpleNamespace(
+      meta=SimpleNamespace(laneChangeState="none"),
+      laneLines=_StrictCapnpList([
+        SimpleNamespace(x=xs, y=_StrictCapnpList([-5.4, -5.4, -5.4])),
+        SimpleNamespace(x=xs, y=_StrictCapnpList([-1.8, -1.8, -1.8])),
+        SimpleNamespace(x=xs, y=_StrictCapnpList([1.8, 1.8, 1.8])),
+        SimpleNamespace(x=xs, y=_StrictCapnpList([5.4, 5.4, 5.4])),
+        SimpleNamespace(x=xs, y=_StrictCapnpList([9.0, 9.0, 9.0])),
+      ]),
+      laneLineProbs=_StrictCapnpList([0.9, 0.95, 0.95, 0.9]),
+      roadEdges=_StrictCapnpList([
+        SimpleNamespace(x=xs, y=_StrictCapnpList([-5.4, -5.4, -5.4])),
+        SimpleNamespace(x=xs, y=_StrictCapnpList([5.4, 5.4, 5.4])),
+      ]),
+      roadEdgeStds=_StrictCapnpList([0.1, 0.1]),
+    )
+    fake_sm = {
+      "carState": SimpleNamespace(vEgo=25.0, leftBlindspot=False, rightBlindspot=False),
+      "modelV2": fake_model,
+      "starpilotPlan": SimpleNamespace(laneWidthLeft=3.6, laneWidthRight=3.6),
+      "mapdOut": SimpleNamespace(
+        tileLoaded=True, lanes=3, oneWay=True, estimatedRoadWidth=11.0,
+        distanceFromWayCenter=0.0, roadContext="freeway",
+        hazard="", nextHazard="merge_right", nextHazardDistance=100.0,
+      ),
+      "radarState": SimpleNamespace(
+        leadOne=SimpleNamespace(status=False),
+        leadTwo=SimpleNamespace(status=False),
+      ),
+      "liveTracks": SimpleNamespace(points=_StrictCapnpList([
+        SimpleNamespace(trackId=5, dRel=18.0, yRel=-2.6, vRel=0.2, yvRel=0.7),
+      ])),
+      "starpilotRadarState": SimpleNamespace(
+        leadLeft=SimpleNamespace(status=False),
+        leadRight=SimpleNamespace(status=False),
+      ),
+    }
+
+    class _FakeSM(dict):
+      def __init__(self, data):
+        super().__init__(data)
+        self.valid = {k: True for k in data}
+        self.recv_frame = {k: 10 for k in data}
+
+    inp = LTA.extract_inputs_from_sm(_FakeSM(fake_sm), started_frame=5, now=3.0)
+    self.assertTrue(inp.model_valid)
+    self.assertEqual(len(inp.lane_lines_x), 4)
+    self.assertEqual(len(inp.road_edges_x), 2)
+    snap = LTA.LaneTrafficAwareness().update(inp)
+    self.assertEqual((snap.lane.current_lane, snap.lane.total_lanes), (2, 3))
+    self.assertEqual(len(snap.side_vehicles), 1)
+    self.assertTrue(snap.merge_warning.active)
+
 
 if __name__ == "__main__":
   unittest.main()
