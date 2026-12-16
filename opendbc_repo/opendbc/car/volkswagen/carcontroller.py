@@ -13,6 +13,12 @@ from opendbc.car.volkswagen.values import CanBus, CarControllerParams, Volkswage
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
+MEB_LOW_SPEED_SMOOTH_BP = [6.7, 11.2]         # m/s (~15-25 mph)
+MEB_LOW_SPEED_SMOOTH_TAU = [0.08, 0.0]        # s; 50 Hz curvature smoothing at low speed
+MEB_CURVATURE_OFFSET_TAU = 0.25               # s; LPF on (CS.curvature_meas - CC.currentCurvature)
+MEB_CURVATURE_OFFSET_SPEED_BP = [8.5, 12.5]   # m/s (~19-28 mph, straddling 10 m/s PID cut-in)
+MEB_LOW_SPEED_FF_SCALE = 0.87
+
 
 class HCAMitigation:
   """
@@ -58,12 +64,27 @@ class CarController(CarControllerBase):
 
     self.apply_torque_last = 0
     self.apply_curvature_last = 0.
+    self.meb_curvature_filtered = 0.
+    self.meb_curvature_offset_filtered = 0.
     self.steering_power_last = 0
     self.accel_last = 0.
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
     self.gra_acc_counter_last = None
     self.hca_mitigation = HCAMitigation(self.CCP)
+
+  @staticmethod
+  def _exp_smooth(target: float, prev: float, tau: float, dt: float) -> float:
+    if tau <= 1e-6:
+      return float(target)
+    alpha = 1.0 - float(np.exp(-dt / tau))
+    return float(alpha * target + (1.0 - alpha) * prev)
+
+  def _clamped_curvature_offset(self, CS, CC) -> float:
+    offset = float(CS.curvature_meas - CC.currentCurvature)
+    if not np.isfinite(offset):
+      return 0.
+    return float(np.clip(offset, -self.CCP.CURVATURE_MAX, self.CCP.CURVATURE_MAX))
 
   def update(self, CC, CS, now_nanos):
     _projection = self.learning_projection_observer
@@ -83,10 +104,19 @@ class CarController(CarControllerBase):
         # MEB rack can be used continuously without time limits
         # maximum real steering angle change ~ 120-130 deg/s
 
-        if CC.latActive:
+        if CC.latActive and CS.out.cruiseState.available:
           hca_enabled = True
-          # compensate the gap between measured and current curvature
-          apply_curvature = actuators.curvature + (CS.curvature_meas - CC.currentCurvature)
+          steer_dt = self.CCP.STEER_STEP * DT_CTRL
+          raw_offset = float(CS.curvature_meas - CC.currentCurvature)
+          self.meb_curvature_offset_filtered = self._exp_smooth(raw_offset, self.meb_curvature_offset_filtered,
+                                                                MEB_CURVATURE_OFFSET_TAU, steer_dt)
+          offset_weight = float(np.interp(CS.out.vEgo, MEB_CURVATURE_OFFSET_SPEED_BP, [0.0, 1.0]))
+          ff_scale = float(np.interp(CS.out.vEgo, MEB_CURVATURE_OFFSET_SPEED_BP, [MEB_LOW_SPEED_FF_SCALE, 1.0]))
+          smooth_tau = 0.0 if CS.out.steeringPressed else float(np.interp(CS.out.vEgo, MEB_LOW_SPEED_SMOOTH_BP,
+                                                                           MEB_LOW_SPEED_SMOOTH_TAU))
+          self.meb_curvature_filtered = self._exp_smooth(float(actuators.curvature) * ff_scale, self.meb_curvature_filtered,
+                                                         smooth_tau, steer_dt)
+          apply_curvature = self.meb_curvature_filtered + offset_weight * self.meb_curvature_offset_filtered
           apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw, CS.curvature_meas,
                                                                    CC.latActive, self.CCP.STEER_STEP)
 
@@ -101,10 +131,14 @@ class CarController(CarControllerBase):
           if self.steering_power_last > 0:  # keep HCA alive until steering power has reduced to zero
             hca_enabled = True
             apply_curvature = float(np.clip(CS.curvature_meas, -self.CCP.CURVATURE_MAX, self.CCP.CURVATURE_MAX))
+            self.meb_curvature_filtered = apply_curvature
+            self.meb_curvature_offset_filtered = self._clamped_curvature_offset(CS, CC)
             steering_power = max(self.steering_power_last - self.CCP.STEERING_POWER_STEP, 0)
           else:
             hca_enabled = False
             apply_curvature = 0.  # inactive curvature
+            self.meb_curvature_filtered = float(np.clip(CS.curvature_meas, -self.CCP.CURVATURE_MAX, self.CCP.CURVATURE_MAX))
+            self.meb_curvature_offset_filtered = self._clamped_curvature_offset(CS, CC)
             steering_power = 0
 
         can_sends.append(mebcan.create_steering_control(self.packer_pt, self.CAN.pt, apply_curvature, hca_enabled, steering_power))

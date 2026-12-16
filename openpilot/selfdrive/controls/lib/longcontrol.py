@@ -48,6 +48,7 @@ class LongControl:
     self.start_speed = tuning.get("start_speed", .3)
     self.stop_accel = tuning.get("stop_accel", CP.stopAccel)
     self.long_control_state = LongCtrlState.off
+    self.is_crv_5g = str(CP.carFingerprint) == "HONDA_CRV_5G"
     self.extension = create_extension(CP, startup_preferences)
     self.stopping_decel_rate = tuning.get("stopping_rate", self.extension.stopping_decel_rate if self.extension is not None else 1.0)
     self.pid = PIDController(self.extension.kp if self.extension is not None else 0.0,
@@ -131,11 +132,14 @@ class LongControl:
         feedforward, extension_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)
       # freeze_integrator: the caller's hold, e.g. a Tesla request carried on under the accelerator (controlsd)
+      crv_brake_freeze = self.is_crv_5g and a_target < -0.1 and error < 0.0
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=feedforward,
-                                     freeze_integrator=freeze_integrator or extension_freeze)
+                                     freeze_integrator=freeze_integrator or extension_freeze or crv_brake_freeze)
       if self.extension is not None:
         output_accel = self.extension.shape_output(output_accel, a_target, error, CS, self.last_output_accel,
                                                   previous_state, should_stop, context)
+      if self.is_crv_5g and a_target < -0.1:
+        output_accel = max(output_accel, float(a_target) - 0.15)
 
     if self.takeoff_starting:
       output_accel = min(output_accel, planner_target)

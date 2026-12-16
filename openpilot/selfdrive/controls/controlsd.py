@@ -26,6 +26,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.highway_correction_gain import HighwayCorrectionGain, read_gain
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.selfdrive.controls.lib.latcontrol_honda_eps import LatControlHondaEps, lateral_delay_schedule, scheduled_lateral_delay
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
@@ -260,6 +261,7 @@ class Controls:
     self.LaC = create_lateral_controller(
       self.CP, self.CI, DT_CTRL, mode=self.lateral_controller_selection.mode, turn_assist=self.vehicle_startup_preferences.turn_assist
     )
+    self.lat_delay_schedule = lateral_delay_schedule(self.CP) if isinstance(self.LaC, LatControlHondaEps) else None
     self.lateral_gain_owner = create_gain_owner(self.params, self.CP, self.LaC)
     if isinstance(self.LaC, LatControlTorque):
       # Only the actual startup owner reads configuration; replay clones stay pure.
@@ -723,7 +725,12 @@ class Controls:
     kona_tau = getattr(self, "kona_smoothing", 0.)
     from openpilot.starpilot.car.subaru.smoothing import seconds as subaru_smooth_seconds, control_maximum
 
-    lat_delay = (self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS + subaru_smooth_seconds(CS.vEgo, control_maximum(self)) +
+    base_lat_delay = (
+      scheduled_lateral_delay(self.lat_delay_schedule, CS.vEgo)
+      if self.lat_delay_schedule is not None
+      else self.sm["lateralDelay"].lateralDelay
+    )
+    lat_delay = (base_lat_delay + LAT_SMOOTH_SECONDS + subaru_smooth_seconds(CS.vEgo, control_maximum(self)) +
                  kona_tau + getattr(self, "bolt_smoothing", 0.))
     if getattr(self, "volkswagen_smoothing", None) is not None:
       lat_delay += self.volkswagen_smoothing.seconds(int(self.sm.logMonoTime["modelV2"]), time.monotonic_ns())

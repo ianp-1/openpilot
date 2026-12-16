@@ -101,9 +101,10 @@ class CarControllerParams:
         self.STEER_LOOKUP = [-8000, -2560, 0, 2560, 8000]
         self.STEER_LOOKUP_V = [-3840, -2560, 0, 2560, 3840]
       elif CP.carFingerprint == CAR.HONDA_CRV_5G:
-        self.STEER_MAX = 10000
-        self.STEER_LOOKUP = [-10000, -2560, 0, 2560, 10000]
-        self.STEER_LOOKUP_V = [-3840, -2560, 0, 2560, 3840]
+        # Linear 0xE4 [0, 4096] torque map for PTM modified EPS (LatControlHondaEps inversion).
+        self.STEER_MAX = 4096
+        self.STEER_LOOKUP = [-4096, 0, 4096]
+        self.STEER_LOOKUP_V = [-4096, 0, 4096]
 
 
 class HondaSafetyFlags(IntFlag):
@@ -148,6 +149,15 @@ class HondaFlags(IntFlag):
   GAS_INTERCEPTOR = 16384
   EPS_ANGLE_LOOP_FW = 32768  # the Accord EPS reports the angle-loop firmware (is_accord_eps_angle_loop_fw)
   EPS_FW_UNREAD = 65536  # Accord with no EPS fw response: the firmware family is unknown, so do not steer
+
+  # Exact EPS firmware profiles with traced variable-gear-ratio tables (bits 17..23).
+  VGR_CLARITY_TRW_A020 = 131072
+  VGR_CIVIC_TBA_C020 = 262144
+  VGR_INSIGHT_TXM_A040 = 524288
+  VGR_CRV_TLA_A040 = 1048576
+  VGR_CIVIC_TBA_C120 = 2097152
+  VGR_RDX_TJB_A220 = 4194304
+  VGR_RIDGELINE_T6Z_A110 = 8388608
 
 
 # Accord EPS angle-loop firmware family: 39990-TVA,A16 + exactly one capital letter (A16A, A16B, A16C ...).  Torque

@@ -7,6 +7,7 @@ from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.steer_ratio import get_honda_vgr_profile, HONDA_VGR_PROFILE_FLAGS
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, MANUAL_TRANS_CARS, MODIFIED_EPS_FW, DBC, \
                                      is_accord_eps_angle_loop_fw
 from opendbc.car.lateral import MAX_LATERAL_ACCEL
@@ -116,6 +117,10 @@ class CarInterface(CarInterfaceBase):
     elif modified_eps:
       ret.dashcamOnly = True
 
+    vgr_profile = get_honda_vgr_profile(car_fw)
+    if vgr_profile is not None:
+      ret.flags |= int(HONDA_VGR_PROFILE_FLAGS[vgr_profile])
+
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = ([[0.3], [0.1]] if eps_modified else [[1.1], [0.33]])
 
@@ -163,11 +168,20 @@ class CarInterface(CarInterfaceBase):
 
     elif candidate == CAR.HONDA_CRV_5G:
       if eps_modified:
-        ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.21], [0.07]]
+        ret.lateralTuning.pid.kpBP, ret.lateralTuning.pid.kpV = [[0., 25. * CV.MPH_TO_MS - 1e-3, 25. * CV.MPH_TO_MS, 50. * CV.MPH_TO_MS], [0.018, 0.024, 0.048, 0.060]]
+        ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kiV = [[0., 25. * CV.MPH_TO_MS - 1e-3, 25. * CV.MPH_TO_MS, 50. * CV.MPH_TO_MS], [0.006, 0.008, 0.016, 0.020]]
+        ret.lateralTuning.pid.kf = 3.6e-6
+        ret.steerAtStandstill, ret.autoResumeSng = True, True
+        ret.minEnableSpeed, ret.minSteerSpeed = -1.0, -1.0
       else:
         ret.lateralTuning.pid.kpBP, ret.lateralTuning.pid.kpV = [[0, 10], [0.16, 0.64]]
         ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kiV = [[0, 10], [0.048, 0.192]]
       ret.wheelSpeedFactor = 1.025
+      ret.longitudinalActuatorDelay = 0.35
+      ret.longitudinalTuning.kpBP = [0., 35.]
+      ret.longitudinalTuning.kpV = [0.25, 0.15]
+      ret.longitudinalTuning.kiBP = [0., 35.]
+      ret.longitudinalTuning.kiV = [0.06, 0.04]
 
     elif candidate == CAR.HONDA_CRV_HYBRID:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.6], [0.18]]

@@ -46,6 +46,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.latcontrol_honda_eps import lateral_delay_schedule, scheduled_lateral_delay
 from openpilot.starpilot.lateral.lane_change_preferences import LiveLaneChangePolicy
 from openpilot.starpilot.lateral.auto_lane_change import (
   ClockEpochGuard, auto_evidence, auto_trigger_engaged, paired_clocks_ns, session_policy, steering_capable,
@@ -579,6 +580,7 @@ def main(demo=False):
   lane_status_sequence = 0
   loop_timing = ModelLoopTiming(cloudlog.event)
   catalog_timing = CatalogInferenceTiming()
+  lat_delay_schedule = lateral_delay_schedule(CP)
 
   while True:
     loop_started = time.perf_counter()
@@ -627,7 +629,12 @@ def main(demo=False):
     subaru_tau = subaru_smooth_seconds(v_ego, subaru_smoothing)
     volkswagen_tau = volkswagen_smoothing(CP, receipt_owner.load)
     steering_smoothing = subaru_tau + volkswagen_tau + kona_tau + bolt_tau
-    lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS + steering_smoothing
+    base_lat_delay = (
+      scheduled_lateral_delay(lat_delay_schedule, v_ego)
+      if lat_delay_schedule is not None
+      else sm["lateralDelay"].lateralDelay
+    )
+    lat_delay = base_lat_delay + LAT_SMOOTH_SECONDS + steering_smoothing
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]

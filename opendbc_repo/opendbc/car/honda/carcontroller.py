@@ -5,6 +5,7 @@ from opendbc.car import ACCEL_MAX_TAKEOFF
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.accord_mvl_stock import AccordMvlStock, qualified as mvl_stock_qualified
 from opendbc.car.honda.modified_civic_steering import ModifiedCivicSteering
@@ -179,7 +180,12 @@ class CarController(CarControllerBase):
       _projection.begin(CC.actuators.torque, self.frame)
     actuators = CC.actuators
     hud_control = CC.hudControl
-    hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
+    if hud_control.speedVisible and not getattr(CS, "is_metric", False) and not getattr(CS, "dynamic_v_cruise_units", False):
+      # Match imperial Honda dash truncation floor(CRUISE_SPEED_KPH * 0.621371) so +/- steps by exact 1 mph
+      target_mph = round(hud_control.setSpeed * CV.MS_TO_MPH)
+      hud_v_cruise = math.ceil(target_mph * CV.MPH_TO_KPH)
+    else:
+      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
     pcm_cancel_cmd = CC.cruiseControl.cancel
     if self.bosch_longitudinal is not None:
       self.bosch_longitudinal.observe_orientation(CC.orientationNED)
@@ -282,9 +288,10 @@ class CarController(CarControllerBase):
         ts = self.frame * DT_CTRL
 
         if self.CP.flags & HondaFlags.BOSCH:
-          gas_force = braking = None
+          gas_force = braking = min_gas_accel = None
           if self.bosch_longitudinal is not None:
             self.accel, self.gas, gas_force, braking = self.bosch_longitudinal.update(CC, CS, accel)
+            min_gas_accel = self.bosch_longitudinal.min_gas_accel
           else:
             self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, ACCEL_MAX_TAKEOFF))
             self.gas = float(np.interp(accel, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))
@@ -292,7 +299,8 @@ class CarController(CarControllerBase):
           stopping = actuators.longControlState == LongCtrlState.stopping
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
           can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
-                                                        self.stopping_counter, self.CP, gas_force=gas_force, braking=braking))
+                                                        self.stopping_counter, self.CP, gas_force=gas_force, braking=braking,
+                                                        min_gas_accel=min_gas_accel))
         else:
           apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
           apply_brake = int(np.clip(apply_brake * self.params.NIDEC_BRAKE_MAX, 0, self.params.NIDEC_BRAKE_MAX - 1))
