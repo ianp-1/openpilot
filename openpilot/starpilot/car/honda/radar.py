@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,20 @@ HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT = 3
 HONDA_BOSCH_A_CHALLENGER_STALE_CYCLES = 2
 HONDA_BOSCH_A_GROSS_DISTANCE_STALE_CYCLES = 3
 HONDA_BOSCH_A_GROSS_DISTANCE_M = 25.0
+RANGE_VREL_SAMPLES = 5  # deque length AND minimum fit length
+RANGE_VREL_MIN_SPAN_S = 0.12
+RANGE_VREL_MAX_SPAN_S = 0.60
+HONDA_BOSCH_A_ACQ_MIN_V_EGO = 15.0        # m/s (~33.5 mph): highway acquisition regime
+HONDA_BOSCH_A_ACQ_MIN_DIST_M = 28.0       # m: never delay close-range cut-in lock-on
+HONDA_BOSCH_A_ACQ_VISION_PROB = 0.85      # defer only when vision lead is highly confident
+HONDA_BOSCH_A_ACQ_MAX_VEL_DEFICIT = 5.0   # m/s (~11 mph): cold-start U11 slower than vision
+HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M = 4.5    # m: physical range drop proving real closure
+HONDA_BOSCH_A_ACQ_MATURE_COUNT = 14       # ~1.0 s at 14.35 Hz
+HONDA_BOSCH_A_ACQ_RATE_TOL_MPS = 2.5      # m/s: U11 must not claim >2.5 m/s more closing than range rate
+HONDA_BOSCH_A_COAST_ACCEL_DECAY = 0.70    # per fresh coast sweep (~0.20 s tau at 14.35 Hz)
+HONDA_BOSCH_A_COAST_MIN_SWEEPS = 4        # ~0.28 s sustained m=0 coast before deferring
+HONDA_BOSCH_A_COAST_MIN_CLOSING_MPS = 2.0 # only defer coast tracks claiming >=2 m/s closing
+HONDA_BOSCH_A_COAST_RATE_TOL_MPS = 3.0    # defer when frozen vRel claims >3 m/s more closing than vRelRange
 POST_STANDSTILL_RADAR_LEAD_PERSISTENCE_FRAMES = 3
 POST_STANDSTILL_RADAR_LEAD_URGENT_TTC = 1.5
 POST_STANDSTILL_RADAR_LEAD_URGENT_DISTANCE = 1.5
@@ -35,8 +50,35 @@ class Track:
     self.K_C = kalman_params.C
     self.K_K = kalman_params.K
     self.kf = KF1D([[v_lead], [0.0]], self.K_A, self.K_C, self.K_K)
+    self.range_hist: deque[tuple[float, float]] = deque(maxlen=RANGE_VREL_SAMPLES)
+    self.vRelRange = float('nan')
+    self.init_d_rel: float | None = None
+    self.coast_sweeps = 0
 
-  def update(self, d_rel: float, y_rel: float, v_rel: float, v_lead: float, measured: bool, measurement_update: bool | None = None):
+  @staticmethod
+  def _fit_range_slope(samples: deque[tuple[float, float]]) -> float:
+    n = len(samples)
+    t_last = samples[-1][0]
+    ts = [p[0] - t_last for p in samples]
+    ds = [p[1] for p in samples]
+    t_mean = sum(ts) / n
+    d_mean = sum(ds) / n
+    denom = sum((t - t_mean) ** 2 for t in ts)
+    if denom <= 1e-12:
+      return float('nan')
+    return sum((t - t_mean) * (d - d_mean) for t, d in zip(ts, ds, strict=True)) / denom
+
+  def update(
+    self,
+    d_rel: float,
+    y_rel: float,
+    v_rel: float,
+    v_lead: float,
+    measured: bool,
+    measurement_update: bool | None = None,
+    t_now: float = 0.0,
+    coast_update: bool = False,
+  ):
     self.dRel = d_rel
     self.yRel = y_rel
     self.vRel = v_rel
@@ -44,8 +86,26 @@ class Track:
     self.measured = measured
     if measurement_update is None:
       measurement_update = True
-    if measurement_update and self.cnt > 0:
-      self.kf.update(self.vLead)
+    if measurement_update or coast_update:
+      if self.init_d_rel is None:
+        self.init_d_rel = float(d_rel)
+      self.range_hist.append((float(t_now), float(d_rel)))
+      if len(self.range_hist) >= RANGE_VREL_SAMPLES:
+        span = self.range_hist[-1][0] - self.range_hist[0][0]
+        if RANGE_VREL_MIN_SPAN_S <= span <= RANGE_VREL_MAX_SPAN_S:
+          self.vRelRange = self._fit_range_slope(self.range_hist)
+        else:
+          self.vRelRange = float('nan')
+          if span > RANGE_VREL_MAX_SPAN_S:
+            self.range_hist.clear()
+            self.range_hist.append((float(t_now), float(d_rel)))
+    if measurement_update:
+      self.coast_sweeps = 0
+      if self.cnt > 0:
+        self.kf.update(self.vLead)
+    elif coast_update:
+      self.coast_sweeps += 1
+      self.kf.set_x([[self.kf.x[SPEED][0]], [self.kf.x[ACCEL][0] * HONDA_BOSCH_A_COAST_ACCEL_DECAY]])
     self.vLeadK = float(self.kf.x[SPEED][0])
     self.aLeadK = float(self.kf.x[ACCEL][0])
     if measurement_update:
@@ -97,6 +157,51 @@ def vision_track_probability(track: Track, lead: capnp._DynamicStructReader, v_e
 
 def honda_bosch_a_low_speed_radar_lead_sane(track: Track, v_ego: float) -> bool:
   return track.cnt >= HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT and track.potential_low_speed_lead(v_ego)
+
+
+def honda_bosch_a_radar_acquisition_sane(
+  track: Track,
+  lead: capnp._DynamicStructReader,
+  v_ego: float,
+  preferred_track_id: int = -1,
+) -> bool:
+  """Defer a newly acquired highway Bosch-A track whose cold-start vRel contradicts confident vision
+  until physical range closure and range-derived velocity corroborate it."""
+  if track.identifier == preferred_track_id:
+    return True
+  if v_ego < HONDA_BOSCH_A_ACQ_MIN_V_EGO or track.dRel < HONDA_BOSCH_A_ACQ_MIN_DIST_M:
+    return True
+  if float(lead.prob) < HONDA_BOSCH_A_ACQ_VISION_PROB:
+    return True
+  vel_deficit = float(lead.v[0]) - float(track.vLead)
+  if vel_deficit <= HONDA_BOSCH_A_ACQ_MAX_VEL_DEFICIT:
+    return True
+  v_rel_range = float(getattr(track, 'vRelRange', float('nan')))
+  range_rate_agrees = (
+    math.isfinite(v_rel_range) and
+    float(track.vRel) >= v_rel_range - HONDA_BOSCH_A_ACQ_RATE_TOL_MPS
+  )
+  if not range_rate_agrees:
+    return False
+  init_d = getattr(track, 'init_d_rel', None)
+  init_d = track.dRel if init_d is None else init_d
+  net_drop = float(init_d) - float(track.dRel)
+  return net_drop >= HONDA_BOSCH_A_ACQ_CONFIRM_DROP_M or track.cnt >= HONDA_BOSCH_A_ACQ_MATURE_COUNT
+
+
+def honda_bosch_a_radar_coast_sane(track: Track, v_ego: float) -> bool:
+  """Defer a highway Bosch-A track stuck in sustained velocity coasting when its frozen
+  closing vRel contradicts physical range rate (e.g. range opening while claiming closing)."""
+  if getattr(track, 'coast_sweeps', 0) < HONDA_BOSCH_A_COAST_MIN_SWEEPS:
+    return True
+  if v_ego < HONDA_BOSCH_A_ACQ_MIN_V_EGO or track.dRel < HONDA_BOSCH_A_ACQ_MIN_DIST_M:
+    return True
+  if float(track.vRel) > -HONDA_BOSCH_A_COAST_MIN_CLOSING_MPS:
+    return True
+  v_rel_range = float(getattr(track, 'vRelRange', float('nan')))
+  if not math.isfinite(v_rel_range):
+    return True
+  return float(track.vRel) >= v_rel_range - HONDA_BOSCH_A_COAST_RATE_TOL_MPS
 
 
 def post_standstill_radar_lead_is_urgent(lead: dict[str, Any]) -> bool:
@@ -183,6 +288,11 @@ def get_lead(
   filtered_lead_prob = float(lead_msg.prob if lead_prob is None else lead_prob)
   if len(tracks) > 0 and ready and (filtered_lead_prob > lead_detection_probability):
     track = match_vision_to_track(v_ego, lead_msg, tracks, preferred_track_id=preferred_track_id)
+    if track is not None and (
+      not honda_bosch_a_radar_acquisition_sane(track, lead_msg, v_ego, preferred_track_id) or
+      not honda_bosch_a_radar_coast_sane(track, v_ego)
+    ):
+      track = None
   else:
     track = None
   lead_dict = {'present': False}
@@ -335,12 +445,17 @@ class BoschALeadPolicy:
         del self.tracks[identifier]
     if len(sm['modelV2'].leadsV3) < 2:
       self._remember_post_standstill_state(bool(sm['carState'].standstill), False)
+    t_now = float(sm.logMonoTime['radarTracks']) * 1e-9
     for identifier, point in points.items():
       v_lead = point.vRel + radar.v_ego_hist[0]
       if identifier not in self.tracks:
         self.tracks[identifier] = Track(identifier, v_lead, radar.kalman_params)
       measured = bool(point.deprecated.measured and fresh)
-      self.tracks[identifier].update(point.dRel, point.yRel, point.vRel, v_lead, measured, measured)
+      coast_update = bool(fresh and not point.deprecated.measured)
+      self.tracks[identifier].update(
+        point.dRel, point.yRel, point.vRel, v_lead, measured, measured,
+        t_now=t_now, coast_update=coast_update,
+      )
       if not point.deprecated.measured:
         # A range-based coast can close faster than its frozen velocity filter.
         track = self.tracks[identifier]
