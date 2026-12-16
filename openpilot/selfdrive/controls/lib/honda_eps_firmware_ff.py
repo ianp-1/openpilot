@@ -458,10 +458,18 @@ class HondaEpsLateralCore:
     limit = self.ff.cal.output_ceiling()
     self.pid.set_limits(limit, -limit)
     i_scale = speed_band(v_ego, self.i_scale)
-    self.pid.update(error, speed=v_ego, feedforward=ff,
-                    freeze_integrator=steer_limited or steering_pressed or v_ego < INTEGRATOR_MIN_SPEED,
-                    integrator_gain_scale=i_scale,
-                    reset_integrator=i_scale <= 0.0 or v_ego < INTEGRATOR_MIN_SPEED)
+    if i_scale <= 0.0 or v_ego < INTEGRATOR_MIN_SPEED:
+      self.pid.i = 0.0
+    freeze_i = steer_limited or steering_pressed or v_ego < INTEGRATOR_MIN_SPEED or i_scale <= 0.0
+    if not freeze_i and i_scale != 1.0:
+      prev_dt = self.pid.i_dt
+      self.pid.i_dt = prev_dt * i_scale
+      try:
+        self.pid.update(error, speed=v_ego, feedforward=ff, freeze_integrator=False)
+      finally:
+        self.pid.i_dt = prev_dt
+    else:
+      self.pid.update(error, speed=v_ego, feedforward=ff, freeze_integrator=freeze_i)
     output = max(min(self.pid.p * speed_band(v_ego, self.p_scale) + self.pid.i + self.pid.d + ff, limit), -limit)
 
     if self.output_lpf_enabled:
