@@ -1446,11 +1446,18 @@ class Car(VehicleKeepalive):
   def update_vehicle_state_context(self, state):
     update_startup_state_context(self, state, clock_pair_ns)
 
-  def save_previous_car_params(self):
+  def save_previous_car_params(self, curr_cp=None):
     prev_cp = get_cache(self.params, "CarParamsPersistent")
+    cp = curr_cp if curr_cp is not None else getattr(self, "CP", None)
+    if cp is not None:
+      from openpilot.starpilot.common.per_car_calibration import sync_per_car_calibration
+      prev_cp = sync_per_car_calibration(self.params, prev_cp, cp)
     if prev_cp is not None:
-      with car.CarParams.from_bytes(prev_cp) as previous:
-        put_cache(self.params, "CarParamsPrevRoute", previous, block=True)
+      if isinstance(prev_cp, (bytes, bytearray)):
+        with car.CarParams.from_bytes(bytes(prev_cp)) as previous:
+          put_cache(self.params, "CarParamsPrevRoute", previous, block=True)
+      else:
+        put_cache(self.params, "CarParamsPrevRoute", prev_cp, block=True)
 
   stage_ioniq6_startup_readiness = stage_ioniq6_startup_readiness
 

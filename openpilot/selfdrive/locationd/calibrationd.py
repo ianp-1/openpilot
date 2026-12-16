@@ -166,7 +166,10 @@ class Calibrator:
     # TODO: add height spread check with smooth transition too
     spread_too_high = self.calib_spread[1] > MAX_ALLOWED_PITCH_SPREAD or self.calib_spread[2] > MAX_ALLOWED_YAW_SPREAD
     if spread_too_high and self.cal_status == log.ExtrinsicsCalibration.Status.calibrated:
-      self.reset(self.rpys[self.block_idx - 1], smooth_from=self.rpy)
+      self.reset(self.rpys[self.block_idx - 1], valid_blocks=1,
+                 wide_from_device_euler_init=self.wide_from_device_eulers[self.block_idx - 1],
+                 height_init=self.heights[self.block_idx - 1],
+                 smooth_from=self.rpy)
       self.cal_status = log.ExtrinsicsCalibration.Status.recalibrating
 
     write_this_cycle = (self.idx == 0) and (self.block_idx % (INPUTS_WANTED//5) == 5)

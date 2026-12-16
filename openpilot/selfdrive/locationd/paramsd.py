@@ -13,6 +13,7 @@ from openpilot.selfdrive.locationd.models.car_kf import CarKalman, ObservationKi
 from openpilot.selfdrive.locationd.models.constants import GENERATED_DIR
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.common.swaglog import cloudlog
+from openpilot.starpilot.common.per_car_calibration import get_mount_roll_offset_deg
 
 MAX_ANGLE_OFFSET_DELTA = 20 * DT_MDL  # Max 20 deg/s
 ROLL_MAX_DELTA = np.radians(20.0) * DT_MDL  # 20deg in 1 second is well within curvature limits
@@ -27,7 +28,8 @@ LOW_ACTIVE_SPEED = 10.0
 
 
 class VehicleParamsLearner:
-  def __init__(self, CP: car.CarParams, steer_ratio: float, stiffness_factor: float, angle_offset: float, P_initial: np.ndarray | None = None):
+  def __init__(self, CP: car.CarParams, steer_ratio: float, stiffness_factor: float, angle_offset: float, P_initial: np.ndarray | None = None,
+               mount_roll_offset_rad: float = 0.0):
     self.kf = CarKalman(GENERATED_DIR)
 
     self.x_initial = CarKalman.initial_x.copy()
@@ -56,6 +58,7 @@ class VehicleParamsLearner:
     self.avg_offset_valid = True
     self.total_offset_valid = True
     self.roll_valid = True
+    self.mount_roll_offset_rad = float(mount_roll_offset_rad)
 
     self.reset(None)
 
@@ -82,9 +85,11 @@ class VehicleParamsLearner:
 
       localizer_roll, localizer_roll_std = device_motion.orientation.x, device_motion.orientation.x_std
       localizer_roll_std = np.radians(1) if np.isnan(localizer_roll_std) else localizer_roll_std
-      roll_valid = (localizer_roll_std < ROLL_STD_MAX) and (ROLL_MIN < localizer_roll < ROLL_MAX) and msg.sensorsOK
+      # Subtract per-car static mount roll (without touching calibrationd rpyCalib for camera warp)
+      corrected_roll = localizer_roll - self.mount_roll_offset_rad
+      roll_valid = (localizer_roll_std < ROLL_STD_MAX) and (ROLL_MIN < corrected_roll < ROLL_MAX) and msg.sensorsOK
       if roll_valid:
-        roll = localizer_roll
+        roll = corrected_roll
         # Experimentally found multiplier of 2 to be best trade-off between stability and accuracy or similar?
         roll_std = 2 * localizer_roll_std
       else:
@@ -258,7 +263,9 @@ def main():
   CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
 
   steer_ratio, stiffness_factor, angle_offset_deg, pInitial = retrieve_initial_vehicle_params(params, CP, REPLAY, DEBUG)
-  learner = VehicleParamsLearner(CP, steer_ratio, stiffness_factor, np.radians(angle_offset_deg), pInitial)
+  mount_roll_offset_rad = float(np.radians(get_mount_roll_offset_deg(params, CP.carFingerprint)))
+  learner = VehicleParamsLearner(CP, steer_ratio, stiffness_factor, np.radians(angle_offset_deg), pInitial,
+                                 mount_roll_offset_rad=mount_roll_offset_rad)
   from openpilot.starpilot.lateral.gm_geometry_runtime import GeometryPublicationOwner
   geometry_owner = GeometryPublicationOwner(params, CP)
 
