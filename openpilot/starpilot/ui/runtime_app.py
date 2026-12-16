@@ -18,6 +18,7 @@ from typing import Any, cast
 from collections.abc import Callable
 
 from openpilot.starpilot.ui.path_markers import path_markers
+from openpilot.starpilot.ui.lane_indicator_renderer import LaneIndicatorRenderer
 from openpilot.starpilot.ui.raylib import rl
 import openpilot.cereal.messaging as messaging
 from opendbc.car.structs import car as car_schema
@@ -199,10 +200,14 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
                             pip_layer=self._render_pip)
       self.view.onroad.driver_monitor_layer = self._render_driver_monitor
       self._driver_monitor_layer = None
+      self.lane_indicator = LaneIndicatorRenderer(self.fonts, compact=(profile == Profile.COMPACT))
       if profile == Profile.COMPACT:
         self.view.onroad.stock_confidence_layer = lambda rect, state: render_stock_confidence(camera_owner, rect, state)
         self.view.onroad.stock_confidence_reset = camera_owner.reset_stock_confidence_layer
-        self.view.onroad.extra_overlays = lambda rect, state: camera_owner.render_model_source_layer(rect, show_long_indicator=None)
+        def compact_overlays(rect, state):
+          camera_owner.render_model_source_layer(rect, show_long_indicator=None)
+          self.lane_indicator.render(rect, ui_state, state)
+        self.view.onroad.extra_overlays = compact_overlays
       else:
         def gpu_layer(rect, state):
           # Keep the model source's native status, fade and warning artwork.
@@ -214,6 +219,7 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
             camera_owner.render_model_source_layer(rl.Rectangle(-90, -66, 210, 132))
           finally:
             rl.rl_pop_matrix()
+          self.lane_indicator.render(rect, ui_state, state)
         self.view.onroad.extra_overlays = gpu_layer
     except Exception:
       self.fonts.close()
